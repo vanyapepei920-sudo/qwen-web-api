@@ -51,7 +51,8 @@ pip install truststore
 3. Во вкладке **Headers → Request Headers** найди:
    - `authorization: Bearer eyJ...` → скопируй **после** `Bearer` → это **токен**
    - `cookie: cna=...; ...` → скопируй **всю** строку целиком → это **cookie**
-
+### Предупреждение
+ВАЖНО! КЛЮЧ ВРЕМЕННЫЙ, 15-30 МИНУТ! ЕСЛИ ПЕРЕСТАЛ РАБОТАТЬ = ЗАНОГО КОПИРУЙТЕ ЕГО
 ### 2. Запусти
 
 ```bash
@@ -180,7 +181,8 @@ pip install truststore
 3. Under **Headers → Request Headers**:
    - `authorization: Bearer eyJ...` → copy the part **after** `Bearer` → **token**
    - `cookie: cna=...; ...` → copy the **entire** string → **cookie**
-
+### Warning
+important! THE KEY IS TEMPORARY, 15-30 MINUTES! IF IT STOPS WORKING = COPY IT AGAIN
 ### 2. Run
 
 ```bash
