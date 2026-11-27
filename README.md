@@ -139,6 +139,8 @@ Qwen:
 
 MIT. Свободно использовать, модифицировать, распространять.
 
+## Помощь
+Если остался вопрос или проблема, пишите на почту vanyapepei920@gmail.com
 ---
 
 # 🇬🇧 English
@@ -225,3 +227,6 @@ This is **unofficial** software, not affiliated with Alibaba or the Qwen team. U
 ## 📜 License
 
 MIT. Free to use, modify, and redistribute.
+
+## Help
+If you have any questions or problems, please write to vanyapepei920@gmail.com.
