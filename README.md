@@ -37,9 +37,7 @@
 ## 📦 Установка
 
 ```bash
-pip install requests
-# Опционально (безопасный SSL через сертификаты Windows):
-pip install truststore
+pip install requests pillow mss sounddevice speechrecognition edge-tts truststore
 ```
 
 ## 🚀 Быстрый старт
