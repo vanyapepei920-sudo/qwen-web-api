@@ -1,6 +1,5 @@
-# qwen_cmd.py — БЕЗ локального интерпретатора: только ВСТРОЕННЫЙ code-interpreter Qwen,
-# его работа видна в реальном времени. Картинки через upload, авто-скрин только /look и
-# /screen, поиск с фолбэком, VAD, озвучка, капча вручную, память.
+# qwen_cmd.py — лестница упрощения payload (обход Internal_Server_Error), встроенный
+# интерпретатор виден в реальном времени, upload-картинки, поиск, VAD, озвучка, капча вручную.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
@@ -112,6 +111,20 @@ def is_captcha_payload(x):
     if isinstance(x,str): return captcha_url_from_text(x) is not None
     if isinstance(x,dict): return bool(extract_captcha(x)) or captcha_url_from_text(json.dumps(x,ensure_ascii=False)) is not None
     return False
+def server_error_of(evt):
+    """Распознаёт серверные ошибки вида success:false / data.code."""
+    if not isinstance(evt,dict): return None
+    if evt.get("success") is False:
+        d=evt.get("data") or {}
+        code=d.get("code") or evt.get("code") or evt.get("error_code") or "SERVER_ERROR"
+        det=d.get("details") or d.get("message") or evt.get("details") or evt.get("message") or ""
+        return QwenError(str(code),str(det),None)
+    if evt.get("code") and not evt.get("choices"):
+        return QwenError(str(evt.get("code")),str(evt.get("details") or evt.get("message") or ""),None)
+    return None
+def is_internal(e):
+    s=(e.error_id or "")+" "+(e.error_text or "")
+    return ("Internal" in s) or ("internal" in s) or e.error_id in ("SERVER_ERROR","UNKNOWN")
 def needs_look(t):
     low=(t or "").lower(); return any(m in low for m in LOOK_MARKERS)
 def decode_data_url(u):
@@ -144,7 +157,6 @@ def phase_of(evt):
             if p: return str(p).lower()
     return (evt.get("phase") or "").lower()
 def interp_extra_of(evt):
-    """Достаёт вывод/вызовы встроенного интерпретатора из extra и tool_calls."""
     found=[]
     for ch in evt.get("choices") or []:
         d=ch.get("delta") or {}; m=ch.get("message") or {}
@@ -647,10 +659,10 @@ class QwenChat:
         try:
             d=resp.json()
             if isinstance(d,dict):
+                se=server_error_of(d)
+                if se: return se
                 if isinstance(d.get("error"),dict):
                     e=d["error"]; eid=e.get("code") or e.get("id") or "UNKNOWN"; et=e.get("message") or str(e)
-                elif d.get("success") is False:
-                    eid=d.get("error_code") or "UNKNOWN"; et=d.get("error_message") or str(d)
                 elif "ret" in d:
                     ret=d["ret"]; eid=ret[0] if isinstance(ret,list) and ret else "UNKNOWN"; et="; ".join(map(str,ret))
                     cu=extract_captcha(d)
@@ -753,17 +765,17 @@ class QwenChat:
                 if is_captcha_payload(s): raise CaptchaError(captcha_url_from_text(s) or "PUNISH_PAGE")
                 try: evt=json.loads(s)
                 except ValueError: continue
+                se=server_error_of(evt)
+                if se: raise se
                 if isinstance(evt,dict):
                     cap=extract_captcha(evt)
                     if cap: raise CaptchaError(cap)
                     if evt.get("ret") or evt.get("error"):
                         raise self.parse_error(type("R",(),{"status_code":200,"text":s,"headers":{},"json":lambda e=evt:e})())
                 collect_sources(evt,res["sources"]); ph=phase_of(evt)
-
-                # ===== ВСТРОЕННЫЙ ИНТЕРПРЕТАТОР: показываем работу в реальном времени =====
                 if show_exec:
-                    is_interp = any(k in ph for k in INTERP_PHASES)
-                    extras = interp_extra_of(evt)
+                    is_interp=any(k in ph for k in INTERP_PHASES)
+                    extras=interp_extra_of(evt)
                     if is_interp or extras:
                         if not interp_shown:
                             print(f"\n{CYAN}🖥 [встроенный интерпретатор]{RESET}",flush=True); interp_shown=True
@@ -774,7 +786,6 @@ class QwenChat:
                             tag="вывод" if kind=="out" else "вызов"
                             print(f"\n{CYAN}🖥 {tag}: {val[:600]}{RESET}",flush=True)
                         continue
-
                 if any(k in ph for k in SEARCH_PHASES):
                     if not shown: print(f"\n{GRAY}🔍 ищу в интернете...{RESET}",flush=True); shown=True
                     t=collect_text(evt)
@@ -825,12 +836,8 @@ class QwenChat:
             model,media_params=self.prepare_media(chat_type)
             if not model: self.print_error(QwenError("NO_MEDIA",f"нет модели {chat_type}")); return None
         base_eff="web_dev" if (self.web_dev and chat_type=="t2t") else chat_type
-        mcp=[]
         caps=self.model_caps.get(model,{})
-        if searching and "fire-crawl" in caps.get("mcp",[]): mcp.append("fire-crawl")
-        # ===== ВСТРОЕННЫЙ code-interpreter =====
-        use_exec = self.builtin_exec and chat_type=="t2t" and "code-interpreter" in caps.get("mcp",[])
-        if use_exec: mcp.append("code-interpreter")
+        use_exec=self.builtin_exec and chat_type=="t2t" and "code-interpreter" in caps.get("mcp",[])
         img_sources=[]
         for p in atts:
             try:
@@ -851,14 +858,26 @@ class QwenChat:
         ts=int(time.time()*1000)
         final=""; sources=[]; urls=[]; raw=[]
         formats=["files","contentlist"] if img_sources else ["plain"]
-        attempts=[("search",formats),(base_eff,formats)] if searching else [(base_eff,formats)]
-        for ai,(eff,fmts) in enumerate(attempts):
-            pid=self.last_id
-            feat={"output_schema":"phase","thinking_enabled":self.thinking and chat_type=="t2t"}
-            if self.web_dev and chat_type=="t2t": feat["web_dev"]=True; feat["artifacts"]=True
-            if searching: feat["search_enabled"]=True; feat["enable_search"]=True
-            if use_exec: feat["code_interpreter"]=True; feat["mcp"]=True
-            for fmt in fmts:
+        # ===== ЛЕСТНИЦА УПРОЩЕНИЯ: от богатого payload к минимальному =====
+        variants=[]
+        if searching: variants.append(("search",use_exec,True))
+        variants.append((base_eff,use_exec,searching))
+        variants.append((base_eff,False,searching))
+        variants.append((base_eff,False,False))
+        seen=set(); uniq=[]
+        for v in variants:
+            if v not in seen: seen.add(v); uniq.append(v)
+        for vi,(eff,use_mcp,use_search) in enumerate(uniq):
+            mcp=[]
+            if use_search and "fire-crawl" in caps.get("mcp",[]): mcp.append("fire-crawl")
+            if use_mcp: mcp.append("code-interpreter")
+            variant_failed=False
+            for fmt in formats:
+                pid=self.last_id
+                feat={"output_schema":"phase","thinking_enabled":self.thinking and chat_type=="t2t"}
+                if self.web_dev and chat_type=="t2t": feat["web_dev"]=True; feat["artifacts"]=True
+                if use_search: feat["search_enabled"]=True; feat["enable_search"]=True
+                if use_mcp: feat["code_interpreter"]=True; feat["mcp"]=True
                 if fmt=="contentlist" and img_sources:
                     u=up_urls[0] if up_urls else f"data:{img_sources[0][1]};base64,{base64.b64encode(img_sources[0][0]).decode()}"
                     content=[{"type":"text","text":clean},{"type":"image_url","image_url":{"url":u}}]
@@ -869,19 +888,19 @@ class QwenChat:
                  "content":content,"user_action":"chat" if chat_type=="t2t" else "image","files":files,
                  "timestamp":ts,"models":[model],"chat_type":eff,"feature_config":feat,
                  "extra":{"meta":{"subChatType":eff}},"sub_chat_type":eff,"parent_id":pid}
-                if searching: msg["web_search"]=True; msg["enable_search"]=True
+                if use_search: msg["web_search"]=True; msg["enable_search"]=True
                 if mcp: msg["mcp_tools"]=mcp
                 body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,
                  "chat_mode":"web_dev" if (self.web_dev and chat_type=="t2t") else "normal",
                  "model":model,"parent_id":pid,"messages":[msg],"timestamp":ts}
-                if searching: body["enable_search"]=True; body["web_search"]=True
+                if use_search: body["enable_search"]=True; body["web_search"]=True
                 if mcp: body["mcp_tools"]=mcp
                 if media_params:
                     meta=msg["extra"]["meta"]
                     for k,v in media_params.items():
                         if v is not None: msg[k]=v; meta[k]=v; feat[k]=v
                 if chat_type!="t2t": self._pending_ts=ts
-                label={"t2t":("Qwen [🌐]: " if (self.web_dev) else ("Qwen [🔍]: " if searching else "Qwen: ")),
+                label={"t2t":("Qwen [🌐]: " if (self.web_dev) else ("Qwen [🔍]: " if use_search else "Qwen: ")),
                  "t2i":"🎨 ","t2v":"🎬 "}[chat_type]
                 print(label,end="",flush=True)
                 try:
@@ -901,12 +920,17 @@ class QwenChat:
                     if self.handle_captcha(e.url,require=(_d>=1))=="fail": return None
                     return self.send(text,chat_type,_d+1,image_url,look_allowed)
                 except QwenError as e:
+                    print()
+                    if is_internal(e):
+                        print(f"{YELLOW}↻ сервер отверг вариант {vi+1} ({e.error_id}) — упрощаю запрос{RESET}")
+                        variant_failed=True; break
                     self.print_error(e); return None
                 except requests.exceptions.RequestException as e:
                     self.print_error(QwenError("NETWORK",str(e))); return None
             if final or urls: break
-            if searching and ai==0:
-                print(f"{GRAY}↻ режим search вернул пусто — пробую обычный чат с флагами поиска{RESET}")
+            if variant_failed: continue
+            if vi<len(uniq)-1:
+                print(f"{GRAY}↻ вариант {vi+1} пуст — пробую проще{RESET}")
         self.refresh_last_id()
         if chat_type!="t2t":
             if not urls:
@@ -936,13 +960,13 @@ class QwenChat:
         if img_sources and needs_look(final) and up_ok==0:
             print(f"{YELLOW}💡 Модель не увидела картинку (загрузка не удалась). Обнови cookie: /key{RESET}")
         if sources:
-            uniq,seen=[],set()
+            uniqs,seen2=[],set()
             for s in sources:
                 k=s.get("url") or s.get("title") or json.dumps(s,sort_keys=True)
-                if k not in seen: seen.add(k); uniq.append(s)
-            if uniq:
+                if k not in seen2: seen2.add(k); uniqs.append(s)
+            if uniqs:
                 print("📚 источники:")
-                for s in uniq[:8]:
+                for s in uniqs[:8]:
                     t=(s.get("title") or s.get("url") or "")[:80]; h=s.get("hostname") or ""
                     print(f"  - {t}"+(f" [{h}]" if h else ""))
         if look_allowed and chat_type=="t2t" and needs_look(final):
@@ -1076,7 +1100,7 @@ def main():
     if not q.create_chat(): return
     print("Команды: /settings /new /model /thinking /search /web-developer /screen [on|off]")
     print("         /look [текст] /voice /say <текст> /exec /video <п> /image <п> /key /exit")
-    print('Картинка: "C:\\path\\pic.png" текст | 🖥 = встроенный интерпретатор (виден в реальном времени)\n')
+    print('Картинка: "C:\\path\\pic.png" текст | 🖥 = встроенный интерпретатор | при 500 — авто-упрощение запроса\n')
     while True:
         try: text=input("Ты: ").strip()
         except (EOFError,KeyboardInterrupt): break
