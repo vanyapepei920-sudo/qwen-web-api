@@ -1,5 +1,5 @@
-# qwen_cmd.py — лестница упрощения payload (обход Internal_Server_Error), встроенный
-# интерпретатор виден в реальном времени, upload-картинки, поиск, VAD, озвучка, капча вручную.
+# qwen_cmd.py — финал: лестница упрощения + память отвергнутых вариантов (быстро),
+# встроенный интерпретатор live, upload-картинки, поиск, VAD, озвучка, капча вручную.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
@@ -112,7 +112,6 @@ def is_captcha_payload(x):
     if isinstance(x,dict): return bool(extract_captcha(x)) or captcha_url_from_text(json.dumps(x,ensure_ascii=False)) is not None
     return False
 def server_error_of(evt):
-    """Распознаёт серверные ошибки вида success:false / data.code."""
     if not isinstance(evt,dict): return None
     if evt.get("success") is False:
         d=evt.get("data") or {}
@@ -122,9 +121,6 @@ def server_error_of(evt):
     if evt.get("code") and not evt.get("choices"):
         return QwenError(str(evt.get("code")),str(evt.get("details") or evt.get("message") or ""),None)
     return None
-def is_internal(e):
-    s=(e.error_id or "")+" "+(e.error_text or "")
-    return ("Internal" in s) or ("internal" in s) or e.error_id in ("SERVER_ERROR","UNKNOWN")
 def needs_look(t):
     low=(t or "").lower(); return any(m in low for m in LOOK_MARKERS)
 def decode_data_url(u):
@@ -491,6 +487,7 @@ class QwenChat:
         self.token,self.cookie=token,cookie; self.st=st
         self.chat_id=None; self.last_id=None; self.models=[]; self.model_caps={}
         self.screen=ScreenSession(self); self._pending_ts=0
+        self._failed=set()   # память отвергнутых сервером вариантов (model,eff,mcp,search,think)
     @property
     def model_text(self): return self.st["model_text"]
     @property
@@ -685,10 +682,14 @@ class QwenChat:
         print("!"*60+"\n")
     def handle_captcha(self,url,require=False):
         print(f"\n{'='*60}\n🧩 КАПЧА (WAF Alibaba) — РЕШИ ВРУЧНУЮ\n{'='*60}")
-        print(f"{YELLOW}Открой ссылку в браузере САМ (я ничего не открываю):{RESET}")
-        if url and url!="PUNISH_PAGE": print(f"{CYAN}➡ {url}{RESET}")
-        print(f"{CYAN}➡ Или главный чат (надёжнее): {MAIN_CHAT}{RESET}")
-        print("Реши ползунок/пазл. Затем возьми СВЕЖУЮ cookie: F12 → Network → любой запрос к chat.qwen.ai → Request Headers → cookie:")
+        print(f"{YELLOW}ВАЖНО: punish-ссылка часто НЕ проходит («Проверка не удалась»).{RESET}")
+        print(f"{YELLOW}Решай капчу на ГЛАВНОЙ странице чата, а не по punish-ссылке:{RESET}")
+        print(f"{CYAN}➡ {MAIN_CHAT}{RESET}")
+        if url and url!="PUNISH_PAGE":
+            print(f"{GRAY}(запасная punish-ссылка, если главная не предлагает капчу:){RESET}")
+            print(f"{GRAY}➡ {url}{RESET}")
+        print("Реши ползунок/пазл на главной. Затем возьми СВЕЖУЮ cookie:")
+        print("F12 → Network → любой запрос к chat.qwen.ai → Request Headers → cookie:")
         if require:
             for _ in range(2):
                 n=input("➡ Вставь СВЕЖУЮ cookie (обязательно): ").strip()
@@ -837,6 +838,7 @@ class QwenChat:
             if not model: self.print_error(QwenError("NO_MEDIA",f"нет модели {chat_type}")); return None
         base_eff="web_dev" if (self.web_dev and chat_type=="t2t") else chat_type
         caps=self.model_caps.get(model,{})
+        think_ok=bool(caps.get("thinking"))
         use_exec=self.builtin_exec and chat_type=="t2t" and "code-interpreter" in caps.get("mcp",[])
         img_sources=[]
         for p in atts:
@@ -858,23 +860,26 @@ class QwenChat:
         ts=int(time.time()*1000)
         final=""; sources=[]; urls=[]; raw=[]
         formats=["files","contentlist"] if img_sources else ["plain"]
-        # ===== ЛЕСТНИЦА УПРОЩЕНИЯ: от богатого payload к минимальному =====
         variants=[]
-        if searching: variants.append(("search",use_exec,True))
-        variants.append((base_eff,use_exec,searching))
-        variants.append((base_eff,False,searching))
-        variants.append((base_eff,False,False))
+        if searching: variants.append(("search",use_exec,True,self.thinking and think_ok))
+        variants.append((base_eff,use_exec,searching,self.thinking and think_ok))
+        variants.append((base_eff,False,searching,self.thinking and think_ok))
+        variants.append((base_eff,False,False,self.thinking and think_ok))
+        variants.append((base_eff,False,False,False))
         seen=set(); uniq=[]
         for v in variants:
             if v not in seen: seen.add(v); uniq.append(v)
-        for vi,(eff,use_mcp,use_search) in enumerate(uniq):
+        # пропускаем варианты, которые сервер уже отвергал в этой сессии
+        avail=[v for v in uniq if (model,)+v not in self._failed]
+        if avail: uniq=avail
+        for vi,(eff,use_mcp,use_search,use_think) in enumerate(uniq):
             mcp=[]
             if use_search and "fire-crawl" in caps.get("mcp",[]): mcp.append("fire-crawl")
             if use_mcp: mcp.append("code-interpreter")
             variant_failed=False
             for fmt in formats:
                 pid=self.last_id
-                feat={"output_schema":"phase","thinking_enabled":self.thinking and chat_type=="t2t"}
+                feat={"output_schema":"phase","thinking_enabled":bool(use_think) and chat_type=="t2t"}
                 if self.web_dev and chat_type=="t2t": feat["web_dev"]=True; feat["artifacts"]=True
                 if use_search: feat["search_enabled"]=True; feat["enable_search"]=True
                 if use_mcp: feat["code_interpreter"]=True; feat["mcp"]=True
@@ -921,16 +926,15 @@ class QwenChat:
                     return self.send(text,chat_type,_d+1,image_url,look_allowed)
                 except QwenError as e:
                     print()
-                    if is_internal(e):
-                        print(f"{YELLOW}↻ сервер отверг вариант {vi+1} ({e.error_id}) — упрощаю запрос{RESET}")
-                        variant_failed=True; break
-                    self.print_error(e); return None
+                    self._failed.add((model,eff,use_mcp,use_search,use_think))
+                    print(f"{YELLOW}↻ сервер отверг вариант ({e.error_id}: {e.error_text[:60]}) — упрощаю и запоминаю{RESET}")
+                    variant_failed=True; break
                 except requests.exceptions.RequestException as e:
                     self.print_error(QwenError("NETWORK",str(e))); return None
             if final or urls: break
             if variant_failed: continue
             if vi<len(uniq)-1:
-                print(f"{GRAY}↻ вариант {vi+1} пуст — пробую проще{RESET}")
+                print(f"{GRAY}↻ вариант пуст — пробую проще{RESET}")
         self.refresh_last_id()
         if chat_type!="t2t":
             if not urls:
@@ -1086,7 +1090,7 @@ def main():
         if ok: print(f"✅ {msg}"); break
         print(f"❌ {msg}")
         if "капча" in msg.lower() or "waf" in msg.lower():
-            print(f"{CYAN}Открой ВРУЧНУЮ {MAIN_CHAT}, реши капчу, затем обнови cookie через /key.{RESET}")
+            print(f"{CYAN}Открой ВРУЧНУЮ {MAIN_CHAT}, реши капчу на главной, затем обнови cookie через /key.{RESET}")
         if input("Заменить ключи? (y/n): ").strip().lower()!="y": return
         q.token=input("Токен: ").strip(); q.cookie=input("Cookie: ").strip(); save_env(q.token,q.cookie)
     print("📥 модели..."); loaded=q.load_models()
@@ -1100,7 +1104,7 @@ def main():
     if not q.create_chat(): return
     print("Команды: /settings /new /model /thinking /search /web-developer /screen [on|off]")
     print("         /look [текст] /voice /say <текст> /exec /video <п> /image <п> /key /exit")
-    print('Картинка: "C:\\path\\pic.png" текст | 🖥 = встроенный интерпретатор | при 500 — авто-упрощение запроса\n')
+    print('Картинка: "C:\\path\\pic.png" текст | 🖥 = встроенный интерпретатор | ошибка сервера → авто-упрощение\n')
     while True:
         try: text=input("Ты: ").strip()
         except (EOFError,KeyboardInterrupt): break
