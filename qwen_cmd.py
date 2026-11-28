@@ -1,1556 +1,1076 @@
-# qwen_cmd.py — CMD-чат: нативный поиск Qwen (без локального DuckDuckGo),
-# интерпретатор со стримингом вывода + полный собранный вывод + история запусков,
-# рассуждения блоками, чаты, медиа, капча, память.
-# pip install requests
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import threading
-import time
-import uuid
-import webbrowser
+# qwen_cmd.py — потокобезопасный вывод (без каши), поиск с фолбэком, ИИ сама просит [LOOK],
+# VAD до тишины, авто-микрофон, озвучка всех ответов, капча, медиа, интерпретатор, память.
+# pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui
+import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
+import requests, urllib3
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-import requests
-import urllib3
+# ===== флаг занятости: фоновый /screen молчит, пока основной стримит =====
+MAIN_BUSY = False
+BUSY_LOCK = threading.Lock()
+def set_busy(v):
+    global MAIN_BUSY
+    with BUSY_LOCK: MAIN_BUSY = bool(v)
+def is_busy():
+    with BUSY_LOCK: return MAIN_BUSY
 
-# ===== КОНСОЛЬ: UTF-8 (эмодзи) + ANSI (цвета) =====
 def setup_console():
-    ok = False
-    if os.name == "nt":
-        os.system("chcp 65001 >nul")
-        os.system("")
+    ok=False
+    if os.name=="nt":
+        os.system("chcp 65001 >nul"); os.system("")
         try:
-            import ctypes
-            k = ctypes.windll.kernel32
-            h = k.GetStdHandle(-11)
-            mode = ctypes.c_ulong()
-            if k.GetConsoleMode(h, ctypes.byref(mode)):
-                k.SetConsoleMode(h, mode.value | 0x0004)
-                ok = True
-        except Exception:
-            ok = False
-    else:
-        ok = True
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+            import ctypes; k=ctypes.windll.kernel32; h=k.GetStdHandle(-11); m=ctypes.c_ulong()
+            if k.GetConsoleMode(h,ctypes.byref(m)): k.SetConsoleMode(h,m.value|0x0004); ok=True
+        except Exception: ok=False
+    else: ok=True
+    try: sys.stdout.reconfigure(encoding="utf-8",errors="replace")
+    except Exception: pass
     return ok
-
-COLOR_OK = setup_console()
-GRAY = "\033[90m" if COLOR_OK else ""
-RED = "\033[31m" if COLOR_OK else ""
-RESET = "\033[0m" if COLOR_OK else ""
-# ==================================================
-
-# ===== SSL (антивирус/прокси) =====
+COLOR_OK=setup_console()
+GRAY="\033[90m" if COLOR_OK else ""; RESET="\033[0m" if COLOR_OK else ""
+YELLOW="\033[93m" if COLOR_OK else ""; CYAN="\033[96m" if COLOR_OK else ""
 try:
-    import truststore
-    truststore.inject_into_ssl()
-    VERIFY = True
+    import truststore; truststore.inject_into_ssl(); VERIFY=True
 except ImportError:
-    urllib3.disable_warnings()
-    VERIFY = False
-# ==================================
+    urllib3.disable_warnings(); VERIFY=False
 
-BASE = "https://chat.qwen.ai"
-API = BASE + "/api/v2"
-ENV_FILE = ".env"
-CFG_FILE = "config.json"
-UA_WEB = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36")
-THINK_PHASES = ("think", "thinking", "thinking_summary", "reasoning",
-                "cot", "chain_of_thought", "analysis", "plan", "thought", "reason")
-SEARCH_PHASES = ("search", "web_search", "research", "retrieval", "browse", "fetch", "tool")
-URL_RE = re.compile(r'https?://[^\s<>"\'\\)]+')
-CODE_RE = re.compile(r'```([\w+#.-]*)\r?\n(.*?)```', re.S)
-STEP_RE = re.compile(r'^\s*(?:#{1,4}\s*)?(?:step\s*\d+|шаг\s*\d+|\d+[.)]\s|итак|теперь|далее|вывод|план|analysis|plan|conclusion)', re.I)
-MEDIA_EXT = (".mp4", ".mov", ".webm", ".png", ".jpg", ".jpeg", ".webp", ".gif")
-POLL_SEC = 5
-EXEC_SHOW_LIMIT = 4000   # макс. символов финального «полного вывода» в консоли
-
-SERVICE_MARKERS = (
-    "credit", "кредит", "подписк", "subscription", "insufficient", "недостаточно",
-    "требуется", "оформите", "upgrade", "plan", "тариф", "error", "failed",
-    "limit", "quota", "превышен", "denied", "forbidden", "unavailable",
-    "недоступн", "запрет", "платн", "pay", "balance", "баланс",
-)
-STATUS_MARKERS = (
-    "генераци", "generat", "process", "обработк", "ждите", "please wait",
-    "ожидани", "%", "процент", "создаю", "рисую", "render", "подготовк",
-    "creating", "drawing", "composing",
-)
-
-LANG_EXT = {
-    "python": ".py", "py": ".py", "python3": ".py",
-    "javascript": ".js", "js": ".js", "node": ".js", "typescript": ".ts", "ts": ".ts",
-    "jsx": ".jsx", "tsx": ".tsx", "html": ".html", "htm": ".html",
-    "css": ".css", "scss": ".scss", "json": ".json", "yaml": ".yml", "yml": ".yml",
-    "bash": ".sh", "shell": ".sh", "sh": ".sh", "zsh": ".sh", "cmd": ".bat",
-    "batch": ".bat", "powershell": ".ps1", "ps1": ".ps1",
-    "cpp": ".cpp", "c++": ".cpp", "c": ".c", "java": ".java", "kt": ".kt",
-    "kotlin": ".kt", "cs": ".cs", "csharp": ".cs", "go": ".go", "rust": ".rs",
-    "rs": ".rs", "php": ".php", "rb": ".rb", "ruby": ".rb", "sql": ".sql",
-    "md": ".md", "markdown": ".md", "txt": ".txt", "toml": ".toml",
-    "ini": ".ini", "xml": ".xml", "svg": ".svg", "dockerfile": ".dockerfile",
-}
-
-DEFAULTS = {
-    "model_text": "qwen3.7-plus",
-    "model_image": "",
-    "model_video": "",
-    "video_duration": 5,
-    "thinking": False,
-    "search": False,
-    "reasoning_blocks": "auto",
-    "code_exec": "ask",
-    "exec_timeout": 30,
-    "auto_save": False,
-    "media_dir": "./media",
-    "media_wait_sec": 300,
-    "code_dir": "./code",
-    "save_code_ask": True,
-    "spa_version": "0.3.26",
-    "bx_v": "2.5.37",
-}
-
+BASE="https://chat.qwen.ai"; API=BASE+"/api/v2"; MAIN_CHAT=BASE+"/"
+ENV_FILE=".env"; CFG_FILE="config.json"
+THINK_PHASES=("think","thinking","thinking_summary","reasoning")
+SEARCH_PHASES=("search","web_search","research","retrieval")
+URL_RE=re.compile(r'https?://[^\s<>"\'\\)]+')
+CODE_RE=re.compile(r'```([\w+#.-]*)\r?\n(.*?)```',re.S)
+ATTACH_RE=re.compile(r'["\']([^"\']+\.(?:png|jpg|jpeg|webp|gif|bmp))["\']',re.I)
+VIDEO_EXT=(".mp4",".mov",".webm",".mkv",".avi"); IMG_EXT=(".png",".jpg",".jpeg",".webp",".gif",".bmp")
+POLL_SEC=5
+LOOK_MARKERS=("[look]","не вижу","скриншот","пришли фото","пришли скрин","no image","не прилетел","покажи экран")
+SERVICE_MARKERS=("credit","кредит","подписк","subscription","insufficient","недостаточно","требуется",
+ "оформите","upgrade","plan","тариф","error","failed","limit","quota","превышен","denied","forbidden",
+ "unavailable","недоступн","запрет","платн","pay","balance","баланс")
+CAPTCHA_MARKERS=("punish","x5secdata","__tmd__","captcha","robot","не робот","убедиться, что вы",
+ "слайдер","滑块","пазл","alibaba group","rgv587","fail_sys_user_validate")
+WEBDEV_HINT="Ты — senior веб-разработчик. Отвечай полным рабочим кодом в markdown-блоках. Для сайтов — единый index.html."
+VOICE_HINT=("Ты голосовой помощник: слышишь речь пользователя и (если приложен) видишь скриншот его экрана. "
+ "Отвечай кратко по-русски, 1-3 предложения. Если тебе НУЖНО увидеть экран, а скриншота нет — "
+ "начни ответ со слова [LOOK], и я пришлю снимок следующим сообщением.")
+TEXT_HINT="Если тебе нужно увидеть экран пользователя, а скриншот не приложен — начни ответ с [LOOK]. Не выдумывай содержимое экрана."
+LANG_EXT={"python":".py","py":".py","javascript":".js","js":".js","node":".js","typescript":".ts","html":".html",
+ "htm":".html","css":".css","json":".json","bash":".sh","sh":".sh","batch":".bat","powershell":".ps1","cpp":".cpp",
+ "c":".c","java":".java","go":".go","rust":".rs","php":".php","rb":".rb","sql":".sql","md":".md","txt":".txt","xml":".xml","svg":".svg","yaml":".yml"}
+DEFAULTS={"model_text":"qwen3.7-plus","model_image":"","model_video":"","video_duration":5,"thinking":False,
+ "search":False,"web_dev":False,"code_exec":"ask","exec_timeout":30,"auto_save":False,"media_dir":"./media",
+ "media_wait_sec":300,"code_dir":"./code","web_dir":"./web","save_code_ask":True,"spa_version":"0.3.26","bx_v":"2.5.37",
+ "speak_all":True,"screen_silence_sec":3,"screen_max_listen":60,"screen_vad_threshold":0.008,"screen_device":-1,
+ "screen_tts":True,"screen_cursor":True,"screen_max_width":1280,"screen_jpeg_quality":75,
+ "screen_voice":"ru-RU-DmitryNeural","screen_tts_engine":"auto"}
 
 class QwenError(Exception):
-    def __init__(self, error_id, error_text, status=None):
-        self.error_id, self.error_text, self.status = error_id, error_text, status
-        super().__init__(f"[{error_id}] {error_text}")
-
-
+    def __init__(self,eid,et,status=None): self.error_id,self.error_text,self.status=eid,et,status; super().__init__(f"[{eid}] {et}")
 class CaptchaError(Exception):
-    def __init__(self, url):
-        self.url = url
-        super().__init__(f"captcha: {url}")
+    def __init__(self,url): self.url=url or ""; super().__init__(f"captcha: {self.url or MAIN_CHAT}")
 
-
-# ---------- файлы ----------
 def load_env():
     if os.path.exists(ENV_FILE):
-        for line in open(ENV_FILE, encoding="utf-8"):
-            line = line.strip()
+        for line in open(ENV_FILE,encoding="utf-8"):
+            line=line.strip()
             if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"'))
-    return os.environ.get("QWEN_AUTH_TOKEN", ""), os.environ.get("QWEN_COOKIE", "")
-
-
-def save_env(token, cookie):
-    with open(ENV_FILE, "w", encoding="utf-8") as f:
-        f.write(f'QWEN_AUTH_TOKEN={token}\nQWEN_COOKIE="{cookie}"\n')
-    print(f"💾 Ключи сохранены в {ENV_FILE}")
-
-
+                k,v=line.split("=",1); os.environ.setdefault(k.strip(),v.strip().strip('"'))
+    return os.environ.get("QWEN_AUTH_TOKEN",""),os.environ.get("QWEN_COOKIE","")
+def save_env(t,c):
+    open(ENV_FILE,"w",encoding="utf-8").write(f'QWEN_AUTH_TOKEN={t}\nQWEN_COOKIE="{c}"\n'); print(f"💾 {ENV_FILE}")
 def load_settings():
-    s = dict(DEFAULTS)
+    s=dict(DEFAULTS)
     if os.path.exists(CFG_FILE):
-        try:
-            s.update(json.load(open(CFG_FILE, encoding="utf-8")))
-        except Exception:
-            pass
+        try: s.update(json.load(open(CFG_FILE,encoding="utf-8")))
+        except Exception: pass
     return s
-
-
 def save_settings(s):
-    try:
-        json.dump(s, open(CFG_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    try: json.dump(s,open(CFG_FILE,"w",encoding="utf-8"),ensure_ascii=False,indent=2)
+    except Exception: pass
 
-
-# ---------- парсинг ----------
-def extract_captcha(obj):
-    if isinstance(obj, dict):
-        d = obj.get("data")
-        if isinstance(d, dict) and d.get("url"):
-            return d["url"]
-        if obj.get("url"):
-            return obj["url"]
+def captcha_url_from_text(b):
+    if not b: return None
+    low=b.lower()
+    if not any(m in low for m in CAPTCHA_MARKERS): return None
+    for u in URL_RE.findall(b):
+        ul=u.lower()
+        if "punish" in ul or "x5secdata" in ul or "__tmd__" in ul: return u
+    return "PUNISH_PAGE"
+def extract_captcha(o):
+    if isinstance(o,dict):
+        d=o.get("data")
+        if isinstance(d,dict) and d.get("url"): return d["url"]
+        if o.get("url"): return o["url"]
+        if "ret" in o:
+            cu=captcha_url_from_text(json.dumps(o,ensure_ascii=False))
+            if cu: return cu
     return None
-
-
+def is_captcha_payload(x):
+    if isinstance(x,str): return captcha_url_from_text(x) is not None
+    if isinstance(x,dict): return bool(extract_captcha(x)) or captcha_url_from_text(json.dumps(x,ensure_ascii=False)) is not None
+    return False
+def needs_look(t):
+    low=(t or "").lower(); return any(m in low for m in LOOK_MARKERS)
 def extract_pieces(evt):
-    out = []
+    out=[]
     for ch in evt.get("choices") or []:
-        d = ch.get("delta") or {}
-        m = ch.get("message") or {}
-        phase = (d.get("phase") or m.get("phase") or "").lower()
-        for src in (d, m):
-            for key in ("reasoning_content", "reasoning", "thinking"):
-                v = src.get(key)
-                if v:
-                    out.append(("think", v))
-            c = src.get("content")
-            if c:
-                out.append(("think", c) if phase in THINK_PHASES else ("answer", c))
+        d=ch.get("delta") or {}; m=ch.get("message") or {}
+        ph=(d.get("phase") or m.get("phase") or "").lower()
+        for src in (d,m):
+            for k in ("reasoning_content","reasoning","thinking"):
+                v=src.get(k)
+                if v: out.append(("think",v))
+            c=src.get("content")
+            if c: out.append(("think",c) if ph in THINK_PHASES else ("answer",c))
     if not out:
-        for key in ("reasoning_content", "reasoning"):
-            v = evt.get(key)
-            if v:
-                out.append(("think", v))
-        c = evt.get("content")
-        if c:
-            out.append(("answer", c))
+        for k in ("reasoning_content","reasoning"):
+            v=evt.get(k)
+            if v: out.append(("think",v))
+        c=evt.get("content")
+        if c: out.append(("answer",c))
     return out
-
-
-def extract_struct_code(evt):
-    """Код из структурированных полей события (code+language, tool_calls, function_call)."""
-    blocks = []
-    for ch in evt.get("choices") or []:
-        for src in (ch.get("delta") or {}, ch.get("message") or {}):
-            if src.get("code") and src.get("language"):
-                blocks.append((str(src["language"]).lower(), str(src["code"])))
-            for tc in (src.get("tool_calls") or []):
-                fn = (tc.get("function") or {})
-                args = fn.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        a = json.loads(args)
-                        if isinstance(a, dict) and a.get("code"):
-                            blocks.append((str(a.get("language") or "python").lower(), str(a["code"])))
-                    except ValueError:
-                        pass
-            fc = src.get("function_call")
-            if isinstance(fc, dict):
-                args = fc.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        a = json.loads(args)
-                        if isinstance(a, dict) and a.get("code"):
-                            blocks.append((str(a.get("language") or "python").lower(), str(a["code"])))
-                    except ValueError:
-                        pass
-    return blocks
-
-
 def phase_of(evt):
     for ch in evt.get("choices") or []:
-        for src in (ch.get("delta") or {}, ch.get("message") or {}):
-            p = src.get("phase")
-            if p:
-                return str(p).lower()
+        for src in (ch.get("delta") or {},ch.get("message") or {}):
+            p=src.get("phase")
+            if p: return str(p).lower()
     return (evt.get("phase") or "").lower()
-
-
-def walk_urls(obj, acc):
-    if isinstance(obj, str):
-        acc.extend(URL_RE.findall(obj))
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            walk_urls(v, acc)
-    elif isinstance(obj, list):
-        for v in obj:
-            walk_urls(v, acc)
+def walk_urls(o,acc):
+    if isinstance(o,str): acc.extend(URL_RE.findall(o))
+    elif isinstance(o,dict):
+        for v in o.values(): walk_urls(v,acc)
+    elif isinstance(o,list):
+        for v in o: walk_urls(v,acc)
     return acc
-
-
 def collect_text(evt):
-    parts = []
+    p=[]
     for ch in evt.get("choices") or []:
-        for src in (ch.get("delta") or {}, ch.get("message") or {}):
-            c = src.get("content")
-            if isinstance(c, str) and c.strip():
-                parts.append(c.strip())
-    for k in ("content", "message", "text"):
-        v = evt.get(k)
-        if isinstance(v, str) and v.strip():
-            parts.append(v.strip())
-    return " ".join(parts)
-
-
-def collect_sources(evt, acc):
-    def add_list(lst):
-        if isinstance(lst, list):
-            for it in lst:
-                if isinstance(it, dict):
-                    acc.append(it)
-                elif isinstance(it, str):
-                    acc.append({"url": it, "title": it})
+        for src in (ch.get("delta") or {},ch.get("message") or {}):
+            c=src.get("content")
+            if isinstance(c,str) and c.strip(): p.append(c.strip())
+    for k in ("content","message","text"):
+        v=evt.get(k)
+        if isinstance(v,str) and v.strip(): p.append(v.strip())
+    return " ".join(p)
+def collect_sources(evt,acc):
+    def add(l):
+        if isinstance(l,list):
+            for it in l:
+                if isinstance(it,dict): acc.append(it)
+                elif isinstance(it,str): acc.append({"url":it,"title":it})
     for ch in evt.get("choices") or []:
-        for src in (ch.get("delta") or {}, ch.get("message") or {}):
-            ex = src.get("extra") or {}
-            add_list(ex.get("web_search_info"))
-            add_list(ex.get("search_info"))
-            add_list(ex.get("references"))
-            add_list(ex.get("citations"))
-            add_list(src.get("web_search_info"))
-    add_list(evt.get("web_search_info"))
-    add_list(evt.get("search_info"))
-    add_list((evt.get("extra") or {}).get("web_search_info"))
-    return acc
-
-
-def media_urls_only(urls):
-    media = [u for u in urls if u.lower().split("?")[0].endswith(MEDIA_EXT)]
-    if media:
-        return media
-    cdn = [u for u in urls if any(x in u for x in ("cdn", "oss", "aliyuncs", "qwen"))]
-    return cdn or urls
-
-
-def is_service(text):
-    t = text.lower()
-    return any(m in t for m in SERVICE_MARKERS)
-
-
-def is_status(text):
-    t = text.lower()
-    return any(m in t for m in STATUS_MARKERS)
-
-
-def guess_ext(url, ct):
-    if "mp4" in ct or ".mp4" in url: return ".mp4"
-    if "webm" in ct or ".webm" in url: return ".webm"
-    if "mov" in ct or ".mov" in url: return ".mov"
-    if "webp" in ct or ".webp" in url: return ".webp"
-    if "jpeg" in ct or ".jpg" in url or ".jpeg" in url: return ".jpg"
-    if "png" in ct or ".png" in url: return ".png"
-    if "gif" in ct or ".gif" in url: return ".gif"
+        for src in (ch.get("delta") or {},ch.get("message") or {}):
+            ex=src.get("extra") or {}
+            for k in ("web_search_info","search_info","references","citations"): add(ex.get(k))
+            for k in ("web_search_info","search_info"): add(src.get(k))
+    for k in ("web_search_info","search_info"): add(evt.get(k))
+    add((evt.get("extra") or {}).get("web_search_info")); return acc
+def media_urls_for(urls,kind):
+    want=VIDEO_EXT if kind=="t2v" else IMG_EXT
+    d=[u for u in urls if u.lower().split("?")[0].endswith(want)]
+    if d: return d
+    return [u for u in urls if any(x in u.lower() for x in ("cdn","oss","aliyuncs","qwen")) and any(e in u.lower() for e in want)]
+def is_service(t): return any(m in t.lower() for m in SERVICE_MARKERS)
+def guess_ext(url,ct):
+    for k,e in (("mp4",".mp4"),("webm",".webm"),("mov",".mov"),("webp",".webp"),("jpeg",".jpg"),("png",".png"),("gif",".gif")):
+        if k in ct or k in url: return e
     return ".bin"
-
-
-def save_media(urls, kind, auto=False, folder="./media"):
-    urls = list(dict.fromkeys(urls))
-    if not urls:
-        return
+def save_media(urls,kind,auto=False,folder="./media"):
+    urls=list(dict.fromkeys(urls))
+    if not urls: return
     if not auto:
-        if input(f"Сохранить {kind} ({len(urls)} шт.)? (y/N): ").strip().lower() != "y":
-            return
-        folder = input(f"Директория ({folder}): ").strip() or folder
-    os.makedirs(folder, exist_ok=True)
-    for i, u in enumerate(urls, 1):
+        if input(f"Сохранить {kind}? (y/N): ").strip().lower()!="y": return
+        folder=input(f"Директория ({folder}): ").strip() or folder
+    os.makedirs(folder,exist_ok=True)
+    for i,u in enumerate(urls,1):
         try:
-            r = requests.get(u, timeout=300, verify=VERIFY, stream=True)
-            if r.status_code != 200:
-                print(f"⚠️ HTTP {r.status_code}: {u[:70]}")
-                continue
-            ext = guess_ext(u, r.headers.get("content-type", ""))
-            path = os.path.join(folder, f"{kind}_{int(time.time())}_{i}{ext}")
-            with open(path, "wb") as f:
-                for chunk in r.iter_content(1 << 16):
-                    f.write(chunk)
-            print(f"✅ Сохранено: {path}")
-        except Exception as e:
-            print(f"⚠️ Ошибка сохранения: {e}")
-
-
-# ---------- код: извлечение / сохранение ----------
-def extract_code_blocks(text):
-    blocks = []
-    for m in CODE_RE.finditer(text or ""):
-        lang = (m.group(1) or "txt").strip().lower()
-        code = m.group(2).rstrip("\n")
-        if code.strip():
-            blocks.append((lang, code))
-    return blocks
-
-
-def offer_save_code(blocks, default_dir="./code"):
-    if not blocks:
-        return
-    print(f"\n📝 Код в ответе: {len(blocks)} блок(ов) — " + ", ".join(l for l, _ in blocks))
-    if input("Сохранить код в файлы? (y/N): ").strip().lower() != "y":
-        return
-    folder = input(f"Директория для кода [{default_dir}]: ").strip() or default_dir
-    os.makedirs(folder, exist_ok=True)
-    stamp = int(time.time())
-    for i, (lang, code) in enumerate(blocks, 1):
-        ext = LANG_EXT.get(lang, ".txt")
-        dname = f"code_{stamp}_{i}{ext}"
-        name = input(f"Имя файла #{i} ({lang}) [{dname}]: ").strip() or dname
-        if not os.path.splitext(name)[1]:
-            name += ext
-        path = os.path.join(folder, name)
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(code + "\n")
-            print(f"✅ Сохранено: {path}")
-        except Exception as e:
-            print(f"⚠️ Не удалось сохранить {path}: {e}")
-
-
-# ---------- интерпретатор со СТРИМИНГОМ вывода ----------
-LANG_ALIAS = {
-    "python3": "python", "py": "python",
-    "node": "javascript", "nodejs": "javascript", "js": "javascript",
-    "sh": "bash", "shell": "bash", "zsh": "bash",
-    "bat": "batch", "cmd": "batch",
-    "ps": "powershell", "ps1": "powershell",
-}
-
-
-def run_code_stream(lang, code, timeout=30, on_line=None):
-    """Запускает код, стримя каждую строку через on_line(stream, text).
-    Возвращает (returncode|None, full_stdout, full_stderr, error|None)."""
-    lang = LANG_ALIAS.get((lang or "").lower(), (lang or "").lower())
-    runners = {
-        "python":     (lambda p: [sys.executable, "-X", "utf8", p], ".py"),
-        "javascript": (lambda p: ["node", p], ".js"),
-        "bash":       (lambda p: ["bash", p], ".sh"),
-        "batch":      (lambda p: ["cmd", "/c", p], ".bat"),
-        "powershell": (lambda p: ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", p], ".ps1"),
-    }
-    if lang not in runners:
-        return None, "", "", (f"язык '{lang}' интерпретатор не запускает "
-                              f"(умеет: python, javascript, bash, batch, powershell)")
-    tpl, ext = runners[lang]
-    tmpdir = ".exec_tmp"
-    os.makedirs(tmpdir, exist_ok=True)
-    path = os.path.join(tmpdir, f"run_{int(time.time() * 1000)}{ext}")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(code + "\n")
-    cmd = tpl(path)
-    exe = cmd[0]
-    if exe != sys.executable and shutil.which(exe) is None:
-        return None, "", "", f"не найден '{exe}' в PATH — установи его или выбери другой язык"
+            r=requests.get(u,timeout=300,verify=VERIFY,stream=True)
+            if r.status_code!=200: print(f"⚠️ HTTP {r.status_code}"); continue
+            p=os.path.join(folder,f"{kind}_{int(time.time())}_{i}{guess_ext(u,r.headers.get('content-type',''))}")
+            with open(p,"wb") as f:
+                for ch in r.iter_content(1<<16): f.write(ch)
+            print(f"✅ {p}")
+        except Exception as e: print(f"⚠️ {e}")
+def extract_code_blocks(t):
+    return [((m.group(1) or "txt").strip().lower(),m.group(2).rstrip("\n")) for m in CODE_RE.finditer(t or "") if m.group(2).strip()]
+def offer_save_code(blocks,dd="./code",web_dev=False):
+    if not blocks: return None
+    print(f"\n📝 Код: {len(blocks)} — "+", ".join(l for l,_ in blocks))
+    if web_dev:
+        if input("Сохранить как веб-проект? (Y/n): ").strip().lower()=="n": return None
+        folder=input(f"Папка [{dd}]: ").strip() or dd
+    else:
+        if input("Сохранить? (y/N): ").strip().lower()!="y": return None
+        folder=input(f"Директория [{dd}]: ").strip() or dd
+    os.makedirs(folder,exist_ok=True); st=int(time.time()); saved=[]
+    for i,(lang,code) in enumerate(blocks,1):
+        ext=LANG_EXT.get(lang,".txt")
+        dn="index.html" if web_dev and lang in ("html","htm","") else ("style.css" if web_dev and lang=="css" else ("script.js" if web_dev and lang in ("js","javascript") else f"code_{st}_{i}{ext}"))
+        name=input(f"Имя #{i} ({lang}) [{dn}]: ").strip() or dn
+        if not os.path.splitext(name)[1]: name+=ext
+        p=os.path.join(folder,name)
+        try: open(p,"w",encoding="utf-8").write(code+"\n"); print(f"✅ {p}"); saved.append(p)
+        except Exception as e: print(f"⚠️ {e}")
+    return saved
+def open_in_browser(paths):
+    h=[p for p in (paths or []) if p.lower().endswith(".html")]
+    if not h: return
+    if input(f"Открыть {os.path.basename(h[0])}? (y/N): ").strip().lower()!="y": return
+    webbrowser.open("file:///"+os.path.abspath(h[0]).replace("\\","/")); print("🌐")
+LANG_ALIAS={"python3":"python","py":"python","node":"javascript","js":"javascript","sh":"bash","shell":"bash","bat":"batch","cmd":"batch","ps":"powershell","ps1":"powershell"}
+def run_code(lang,code,timeout=30):
+    lang=LANG_ALIAS.get((lang or "").lower(),(lang or "").lower())
+    R={"python":(lambda p:[sys.executable,"-X","utf8",p],".py"),"javascript":(lambda p:["node",p],".js"),
+       "bash":(lambda p:["bash",p],".sh"),"batch":(lambda p:["cmd","/c",p],".bat"),
+       "powershell":(lambda p:["powershell","-NoProfile","-ExecutionPolicy","Bypass","-File",p],".ps1")}
+    if lang not in R: return None,f"язык '{lang}' не поддерж.",0
+    tpl,ext=R[lang]; os.makedirs(".exec_tmp",exist_ok=True)
+    p=os.path.join(".exec_tmp",f"run_{int(time.time()*1000)}{ext}"); open(p,"w",encoding="utf-8").write(code+"\n"); cmd=tpl(p)
+    if cmd[0]!=sys.executable and shutil.which(cmd[0]) is None: return None,f"нет '{cmd[0]}'",0
+    st=time.time()
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding="utf-8", errors="replace",
-                                cwd=tmpdir, bufsize=1)
-    except Exception as e:
-        return None, "", "", str(e)
+        r=subprocess.run(cmd,capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=timeout,cwd=".exec_tmp")
+        return r,None,int((time.time()-st)*1000)
+    except subprocess.TimeoutExpired: return None,f"таймаут {timeout}с",int((time.time()-st)*1000)
+    except Exception as e: return None,str(e),int((time.time()-st)*1000)
+def show_run(p,lang,ms,path):
+    o,e=(p.stdout or "").rstrip(),(p.stderr or "").rstrip()
+    print(f"\n{'='*60}\n🖥 {lang} | ⏱{ms}мс | exit {p.returncode}\n📄 {path}")
+    if o: print(f"{GRAY}─stdout─{RESET}\n{o}")
+    if e: print(f"{GRAY}─stderr─{RESET}\n{e}")
+    if not o and not e: print("✓ без вывода" if p.returncode==0 else f"⚠ код {p.returncode}")
+    print("="*60+"\n")
+def maybe_run_code(blocks,st):
+    mode=st.get("code_exec","off")
+    if mode=="off" or not blocks: return
+    for i,(lang,code) in enumerate(blocks,1):
+        if not code.strip() or lang in ("html","htm","css","scss","svg"): continue
+        print(f"\n🧾 #{i} ({lang}):"); print(code if len(code)<=500 else code[:500]+"\n…")
+        if mode=="ask" and input("▶ Выполнить? (y/N): ").strip().lower()!="y": continue
+        p,err,ms=run_code(lang,code,int(st.get("exec_timeout",30)))
+        if err: print(f"❌ {err} ({ms}мс)")
+        else: show_run(p,lang,ms,f".exec_tmp/run_{i}")
 
-    out_buf, err_buf = [], []
+PIL_OK=False
+try:
+    from PIL import Image,ImageDraw; PIL_OK=True
+except ImportError: pass
+PYAUTOGUI_OK=False
+try:
+    import pyautogui; PYAUTOGUI_OK=True
+except ImportError: pass
+HAVE_CURSOR=PIL_OK and PYAUTOGUI_OK
+MSS_OK=False
+try:
+    import mss; MSS_OK=True
+except ImportError: pass
+SD_OK=False
+try:
+    import sounddevice as sd; import numpy as np; SD_OK=True
+except ImportError: pass
+SR_OK=False
+try:
+    import speech_recognition as sr; SR_OK=True
+except ImportError: pass
+TTS_OK=False
+try:
+    import pyttsx3; TTS_OK=True
+except ImportError: pass
+EDGE_OK=False
+try:
+    import edge_tts; EDGE_OK=True
+except ImportError: pass
 
-    def reader(pipe, buf, stream):
-        try:
-            for line in iter(pipe.readline, ""):
-                if not line:
-                    break
-                line = line.rstrip("\n")
-                buf.append(line)
-                if on_line:
-                    on_line(stream, line)
-            pipe.close()
-        except Exception:
-            pass
-
-    t1 = threading.Thread(target=reader, args=(proc.stdout, out_buf, "stdout"), daemon=True)
-    t2 = threading.Thread(target=reader, args=(proc.stderr, err_buf, "stderr"), daemon=True)
-    t1.start(); t2.start()
-
-    timed_out = False
+def capture_screen(with_cursor=True):
+    if not MSS_OK: return None,"mss нет"
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        with mss.MSS() as sct:
+            mon=sct.monitors[1]; img=sct.grab(mon); png=mss.tools.to_png(img.rgb,img.size)
+            if with_cursor and HAVE_CURSOR:
+                try:
+                    pil=Image.frombytes("RGB",img.size,img.rgb); dr=ImageDraw.Draw(pil)
+                    cx,cy=pyautogui.position(); rx,ry=cx-mon["left"],cy-mon["top"]
+                    if 0<=rx<img.size[0] and 0<=ry<img.size[1]:
+                        dr.ellipse([rx-7,ry-7,rx+7,ry+7],outline="red",width=3)
+                        dr.line([rx,ry-12,rx,ry+12],fill="red",width=2); dr.line([rx-12,ry,rx+12,ry],fill="red",width=2)
+                    b=io.BytesIO(); pil.save(b,format="PNG"); png=b.getvalue()
+                except Exception: pass
+            return png,None
+    except Exception as e: return None,str(e)
+def compress_image(raw,max_w=1280,quality=75):
+    if not PIL_OK: return raw,"image/png"
+    try:
+        im=Image.open(io.BytesIO(raw))
+        if im.mode in ("RGBA","LA","P"):
+            bg=Image.new("RGB",im.size,(255,255,255)); im=im.convert("RGBA"); bg.paste(im,mask=im.split()[-1]); im=bg
+        else: im=im.convert("RGB")
+        w,h=im.size
+        if w>max_w: im=im.resize((max_w,int(h*max_w/w)),Image.LANCZOS)
+        b=io.BytesIO(); im.save(b,format="JPEG",quality=quality,optimize=True); return b.getvalue(),"image/jpeg"
+    except Exception: return raw,"image/png"
+def make_image_data_url(raw,max_w=1280,quality=75):
+    d,m=compress_image(raw,max_w,quality); return f"data:{m};base64,{base64.b64encode(d).decode()}"
+def image_data_url_from_file(p,max_w=1280,quality=75):
+    return make_image_data_url(open(p,"rb").read(),max_w,quality)
+def image_file_obj(url,name="image.jpg"):
+    return {"type":"image","url":url,"name":name,"size":len(url)}
+def parse_attachments(text):
+    atts,rem=[],text
+    for path in ATTACH_RE.findall(text):
+        path=path.strip()
+        if os.path.exists(path): atts.append(path); rem=rem.replace(f'"{path}"','').replace(f"'{path}",'')
+        else: print(f"⚠️ не найден: {path}")
+    return atts,rem.strip()
+
+DEV_CACHE={"idx":None}
+def _input_devices():
+    try: di=sd.default.device[0] if sd.default.device else None
+    except Exception: di=None
+    devs=[]
+    try:
+        for i,d in enumerate(sd.query_devices()):
+            if d.get("max_input_channels",0)>0: devs.append(i)
+    except Exception: return []
+    if di is not None and di in devs: devs.remove(di); devs.insert(0,di)
+    return devs
+def pick_input_device(force=-1):
+    if force is not None and int(force)>=0: return int(force)
+    if DEV_CACHE["idx"] is not None: return DEV_CACHE["idx"]
+    devs=_input_devices()
+    if not devs: return None
+    best=devs[0]; bestr=-1.0
+    for d in devs[:8]:
         try:
-            proc.kill()
-        except Exception:
-            pass
-    t1.join(timeout=2); t2.join(timeout=2)
+            with sd.InputStream(samplerate=16000,channels=1,dtype="float32",blocksize=4800,device=d) as s:
+                peak=0.0
+                for _ in range(4):
+                    x,_=s.read(4800); peak=max(peak,float(np.max(np.abs(np.nan_to_num(x)))))
+                if peak>bestr: bestr=peak; best=d
+        except Exception: continue
+    DEV_CACHE["idx"]=best
+    return best
+def _wav_from_frames(frames,sr_=16000):
+    import wave
+    arr=np.concatenate(frames,axis=0) if frames else np.zeros((0,1),dtype="float32")
+    arr=np.nan_to_num(arr,nan=0.0,posinf=0.0,neginf=0.0)
+    pcm=(np.clip(arr,-1,1)*32767).astype(np.int16)
+    b=io.BytesIO()
+    with wave.open(b,"wb") as wf: wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr_); wf.writeframes(pcm.tobytes())
+    return b.getvalue()
+def record_until_silence(silence_sec=3,max_sec=60,threshold=0.008,device=-1):
+    if not SD_OK: return None
+    dev=pick_input_device(device)
+    if dev is None: return None
+    sr_=16000; block=int(sr_*0.1)
+    try:
+        frames=[]; silent=0.0; spoke=False; start=time.time()
+        with sd.InputStream(samplerate=sr_,channels=1,dtype="float32",blocksize=block,device=dev) as stream:
+            noise=[]
+            for _ in range(3):
+                d,_=stream.read(block); noise.append(float(np.sqrt(np.mean(np.nan_to_num(d)**2))))
+            thr=max(threshold,(sum(noise)/max(1,len(noise)))*2.5)
+            while time.time()-start<max_sec:
+                d,_=stream.read(block); d=np.nan_to_num(d)
+                rms=float(np.sqrt(np.mean(d**2)))
+                frames.append(d.copy())
+                if rms>thr: spoke=True; silent=0.0
+                elif spoke:
+                    silent+=0.1
+                    if silent>=silence_sec: break
+        if not spoke: return None
+        return _wav_from_frames(frames,sr_)
+    except Exception:
+        return None
+def listen_text(silence_sec=3,max_sec=60,threshold=0.008,device=-1):
+    wav=record_until_silence(silence_sec,max_sec,threshold,device)
+    if not wav: return None
+    if not SR_OK: return None
+    try:
+        r=sr.Recognizer()
+        with sr.AudioFile(io.BytesIO(wav)) as src: audio=r.record(src)
+        return r.recognize_google(audio,language="ru-RU")
+    except Exception: return None
 
-    full_out = "\n".join(out_buf)
-    full_err = "\n".join(err_buf)
-    if timed_out:
-        return None, full_out, full_err, f"таймаут {timeout} сек — код выполнялся слишком долго"
-    return proc.returncode, full_out, full_err, None
+def _play_mp3(path):
+    ps=('Add-Type -AssemblyName PresentationCore;$p=New-Object System.Windows.Media.MediaPlayer;'
+        f'$p.Open("{path}");$p.Play();$w=0;while(-not $p.NaturalDuration.HasTimeSpan -and $w -lt 60){{Start-Sleep -Milliseconds 100;$w++}};'
+        'if($p.NaturalDuration.HasTimeSpan){$e=$p.NaturalDuration.TimeSpan.TotalSeconds;while($p.Position.TotalSeconds -lt $e-0.1){Start-Sleep -Milliseconds 150}};$p.Close()')
+    try: subprocess.run(["powershell","-NoProfile","-Command",ps],timeout=180,capture_output=True); return True
+    except Exception: return False
+def _sapi(t):
+    s=t.replace("'","''")[:900]
+    ps="Add-Type -AssemblyName System.Speech;$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"+f"$s.Speak('{s}')"
+    try: subprocess.run(["powershell","-NoProfile","-Command",ps],timeout=180,capture_output=True); return True
+    except Exception: return False
+def speak(text,voice="ru-RU-DmitryNeural",engine="auto"):
+    text=(text or "").strip()
+    text=re.sub(r"```.*?```"," код. ",text,flags=re.S)
+    text=text[:700]
+    if not text: return
+    order={"edge":["edge"],"sapi":["sapi"],"pyttsx3":["pyttsx3"]}.get(engine,["edge","sapi","pyttsx3"])
+    for e in order:
+        if e=="edge" and EDGE_OK:
+            try:
+                os.makedirs(".exec_tmp",exist_ok=True)
+                mp3=os.path.join(".exec_tmp",f"tts_{int(time.time()*1000)}.mp3")
+                asyncio.run(edge_tts.Communicate(text,voice).save(mp3))
+                if os.path.getsize(mp3)>500 and _play_mp3(mp3): return
+            except Exception: pass
+        elif e=="sapi":
+            if _sapi(text): return
+        elif e=="pyttsx3" and TTS_OK and threading.current_thread() is threading.main_thread():
+            try:
+                en=pyttsx3.init(); en.setProperty("rate",175); ch=None
+                for v in en.getProperty("voices"):
+                    if "ru" in [str(x).lower() for x in (v.languages or [])] or "russian" in (v.name or "").lower(): ch=v.id; break
+                if ch: en.setProperty("voice",ch)
+                en.say(text); en.runAndWait(); en.stop(); return
+            except Exception: pass
+    print(f"{YELLOW}⚠ звука нет: pip install edge-tts{RESET}")
 
+class ScreenSession:
+    def __init__(self,q): self.q=q; self.running=False; self.thread=None; self.turns=0
+    def start(self):
+        if self.running: print("⚠ уже активен"); return
+        miss=[]
+        if not SD_OK: miss.append("sounddevice numpy")
+        if not SR_OK: miss.append("SpeechRecognition")
+        if not MSS_OK: miss.append("mss")
+        if not PIL_OK: miss.append("pillow")
+        if miss: print(f"❌ pip install {' '.join(miss)}"); return
+        self.running=True; self.turns=0
+        self.thread=threading.Thread(target=self._loop,daemon=True); self.thread.start()
+        d=pick_input_device(self.q.st.get("screen_device",-1))
+        print(f"{CYAN}🎙 /screen: слушаю до {self.q.st['screen_silence_sec']}с тишины (микрофон #{d}).{RESET}")
+        print(f"{GRAY}Пока основной чат отвечает — я молчу и не мешаю. /screen off — стоп.{RESET}")
+    def stop(self):
+        self.running=False
+        if self.thread: self.thread.join(timeout=8)
+        print(f"{CYAN}🎙 стоп ({self.turns} реплик){RESET}")
+    def _loop(self):
+        q=self.q
+        sil=int(q.st.get("screen_silence_sec",3)); mx=int(q.st.get("screen_max_listen",60))
+        thr=float(q.st.get("screen_vad_threshold",0.008)); dev=int(q.st.get("screen_device",-1))
+        use_tts=bool(q.st.get("screen_tts",True)); cur=bool(q.st.get("screen_cursor",True))
+        maxw=int(q.st.get("screen_max_width",1280)); qual=int(q.st.get("screen_jpeg_quality",75))
+        voice=q.st.get("screen_voice"); eng=q.st.get("screen_tts_engine","auto")
+        while self.running:
+            try:
+                # НЕ мешаем основному потоку: ждём пока он не стримит
+                if is_busy():
+                    time.sleep(0.5); continue
+                said=listen_text(sil,mx,thr,dev)
+                if not said: continue
+                if is_busy(): continue   # фраза попала под чужой ответ — пропускаем
+                self.turns+=1
+                print(f"\n{CYAN}🗣 {said}{RESET}")
+                img=None
+                if needs_look(said):
+                    png,err=capture_screen(cur)
+                    if png: img=make_image_data_url(png,maxw,qual); print(f"{GRAY}📸 ({len(img)//1024} КБ){RESET}")
+                ans=q.screen_ask(said,img)
+                if needs_look(ans) and img is None:
+                    png,err=capture_screen(cur)
+                    if png:
+                        img=make_image_data_url(png,maxw,qual)
+                        print(f"{GRAY}📸 ИИ попросила [LOOK] — шлю снимок{RESET}")
+                        ans=q.screen_ask("Вот скриншот моего экрана сейчас. Ответь по нему.",img)
+                ans=(ans or "").replace("[LOOK]","").strip()
+                if ans:
+                    print(f"{CYAN}🤖 {ans}{RESET}")
+                    if use_tts: speak(ans,voice,eng)
+                else: print(f"{YELLOW}⚠ пустой ответ{RESET}")
+            except Exception as e:
+                if not is_busy(): print(f"{YELLOW}⚠ screen: {str(e)[:80]}{RESET}")
+                time.sleep(1)
 
-# ---------- клиент ----------
 class QwenChat:
-    def __init__(self, token, cookie, settings):
-        self.token, self.cookie = token, cookie
-        self.st = settings
-        self.chat_id = None
-        self.last_id = None
-        self.models = []
-        self.chat_list = []
-        self.exec_log = []   # история запусков интерпретатора
-
+    def __init__(self,token,cookie,st):
+        self.token,self.cookie=token,cookie; self.st=st
+        self.chat_id=None; self.last_id=None; self.models=[]; self.model_caps={}
+        self.screen=ScreenSession(self); self._pending_ts=0
     @property
-    def model_text(self):  return self.st["model_text"]
+    def model_text(self): return self.st["model_text"]
     @property
-    def model_image(self): return self.st["model_image"]
+    def thinking(self): return bool(self.st["thinking"])
     @property
-    def model_video(self): return self.st["model_video"]
+    def search(self): return bool(self.st["search"])
     @property
-    def thinking(self):    return bool(self.st["thinking"])
-    @property
-    def search(self):      return bool(self.st["search"])
-
-    def headers(self, sse=False):
-        return {
-            "accept": "text/event-stream" if sse else "application/json, text/plain, */*",
-            "accept-language": "ru-RU,ru;q=0.9",
-            "authorization": f"Bearer {self.token}",
-            "bx-v": self.st["bx_v"],
-            "version": self.st["spa_version"],
-            "cookie": self.cookie,
-            "origin": BASE,
-            "referer": BASE + "/",
-            "priority": "u=1, i",
-            "sec-ch-ua": '"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-            "source": "web",
-            "user-agent": UA_WEB,
-            "x-request-id": str(uuid.uuid4()),
-        }
-
-    # ---------- модели ----------
+    def web_dev(self): return bool(self.st["web_dev"])
+    def headers(self,sse=False):
+        return {"accept":"text/event-stream" if sse else "application/json, text/plain, */*",
+         "accept-language":"ru-RU,ru;q=0.9","authorization":f"Bearer {self.token}","bx-v":self.st["bx_v"],
+         "version":self.st["spa_version"],"cookie":self.cookie,"origin":BASE,"referer":BASE+"/","priority":"u=1, i",
+         "sec-ch-ua":'"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"',"sec-ch-ua-mobile":"?0",
+         "sec-ch-ua-platform":'"Windows"',"sec-fetch-dest":"empty","sec-fetch-mode":"cors","sec-fetch-site":"same-origin",
+         "source":"web","user-agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
+         "x-request-id":str(uuid.uuid4())}
     def load_models(self):
         try:
-            r = requests.get(f"{API}/models/", headers=self.headers(),
-                             timeout=30, verify=VERIFY)
-            if r.status_code != 200:
-                print(f"⚠️ Модели: HTTP {r.status_code}")
-                return []
-            data = r.json()
-        except Exception as e:
-            print(f"⚠️ Модели не загрузились: {e}")
-            return []
-        cands = []
-        def find_list(o):
-            if isinstance(o, list):
-                if o and isinstance(o[0], dict) and ("id" in o[0] or "name" in o[0]):
-                    cands.append(o)
-                else:
-                    for x in o:
-                        find_list(x)
-            elif isinstance(o, dict):
-                for v in o.values():
-                    find_list(v)
-        find_list(data)
-        best = []
-        for lst in cands:
-            sc = sum(1 for m in lst if isinstance(m, dict) and m.get("id"))
-            if sc > sum(1 for m in best if isinstance(m, dict) and m.get("id")):
-                best = lst
-        out = []
-        for m in best:
-            if isinstance(m, dict) and (m.get("id") or m.get("name")):
-                mid = m.get("id") or m.get("name")
-                out.append({"id": mid, "name": m.get("name") or mid,
-                            "caps": m.get("capabilities") or {}})
-        self.models = out
-        return out
-
-    def _cap_has(self, caps, key):
-        try:
-            if isinstance(caps, dict):
-                return bool(caps.get(key))
-            if isinstance(caps, list):
-                return key in " ".join(map(str, caps)).lower()
-        except Exception:
-            pass
-        return False
-
-    def _flags(self, caps):
-        f = ""
-        if self._cap_has(caps, "vision") or self._cap_has(caps, "image"): f += " 👁"
-        if self._cap_has(caps, "thinking"): f += " 🧠"
-        if self._cap_has(caps, "video"): f += " 🎬"
+            r=requests.get(f"{API}/models/",headers=self.headers(),timeout=30,verify=VERIFY)
+            if r.status_code!=200: return []
+            data=r.json()
+        except Exception as e: print(f"⚠️ модели: {e}"); return []
+        raw=[]
+        def fl(o):
+            nonlocal raw
+            if isinstance(o,list) and o and isinstance(o[0],dict) and ("id" in o[0] or "name" in o[0]):
+                if len(o)>len(raw): raw=o
+            elif isinstance(o,dict):
+                for v in o.values(): fl(v)
+        fl(data); out=[]; self.model_caps={}
+        for m in raw:
+            if not isinstance(m,dict): continue
+            mid=m.get("id") or m.get("name")
+            if not mid: continue
+            meta=(m.get("info") or {}).get("meta") or {}; caps=meta.get("capabilities") or m.get("capabilities") or {}
+            self.model_caps[mid]={"search":bool(caps.get("search")) or meta.get("auto_search",False),
+             "thinking":bool(caps.get("thinking")),"vision":bool(caps.get("vision")),"video":bool(caps.get("video")),
+             "audio":bool(caps.get("audio")),"chat_types":meta.get("chat_type") or [],"mcp":meta.get("mcp") or []}
+            out.append({"id":mid,"name":m.get("name") or mid})
+        self.models=out; return out
+    def _cap(self,mid,k): return self.model_caps.get(mid,{}).get(k,False)
+    def _flags(self,mid):
+        c=self.model_caps.get(mid,{}); f=""
+        if c.get("vision"):f+=" 👁"
+        if c.get("thinking"):f+=" 🧠"
+        if c.get("video"):f+=" 🎬"
+        if c.get("search"):f+=" 🔍"
+        if c.get("audio"):f+=" 🎤"
         return f
-
-    def show_models(self, cur=None):
-        if not self.models:
-            self.load_models()
-        if not self.models:
-            print("⚠️ Список моделей пуст.")
-            return False
+    def show_models(self,cur=None):
+        if not self.models: self.load_models()
+        if not self.models: print("⚠️ пусто"); return False
         print("\n📋 Модели:")
-        for i, m in enumerate(self.models, 1):
-            mark = "  ← текущая" if cur and m["id"] == cur else ""
-            print(f"{i:>3}. {m['name']}  [{m['id']}]{self._flags(m['caps'])}{mark}")
-        print("  0. оставить")
-        return True
-
-    def _pick(self, cur=None):
-        if not self.show_models(cur):
-            return None
+        for i,m in enumerate(self.models,1):
+            mk="  ← текущая" if cur and m["id"]==cur else ""
+            print(f"{i:>3}. {m['name']}  [{m['id']}]{self._flags(m['id'])}{mk}")
+        print("  0. оставить"); return True
+    def _pick(self,cur=None):
+        if not self.show_models(cur): return None
         while True:
-            ans = input("Выбор (номер / id / часть имени, 0=оставить): ").strip()
-            if not ans:
+            a=input("Выбор (номер/id/часть, 0=оставить): ").strip()
+            if not a: continue
+            if a=="0": return cur
+            if a.isdigit():
+                i=int(a)-1
+                if 0<=i<len(self.models): return self.models[i]["id"]
+                print("⚠️ нет"); continue
+            low=a.lower(); hits=[m for m in self.models if low in m["id"].lower() or low in m["name"].lower()]
+            if len(hits)==1: return hits[0]["id"]
+            if len(hits)>1:
+                for h in hits: print(f"   {h['id']}")
                 continue
-            if ans == "0":
-                return cur
-            if ans.isdigit():
-                idx = int(ans) - 1
-                if 0 <= idx < len(self.models):
-                    return self.models[idx]["id"]
-                print("⚠️ Нет такой позиции.")
-                continue
-            low = ans.lower()
-            hits = [m for m in self.models if low in m["id"].lower() or low in m["name"].lower()]
-            if len(hits) == 1:
-                return hits[0]["id"]
-            if len(hits) > 1:
-                print("Совпадения:")
-                for h in hits:
-                    print(f"   {h['id']}  ({h['name']})")
-                continue
-            if input(f"⚠️ '{ans}' нет в списке. Поставить вручную? (y/n): ").strip().lower() == "y":
-                return ans
-
-    # ---------- рассуждения: блоки или нет ----------
-    def _blocks_enabled(self, model_id):
-        mode = str(self.st.get("reasoning_blocks", "auto")).lower()
-        if mode in ("on", "force", "true"):
-            return True
-        if mode in ("off", "false"):
-            return False
-        low = (model_id or "").lower()
-        if "omni" in low:
-            return False
-        m = next((x for x in self.models if x["id"].lower() == low), None)
-        if m is not None:
-            return self._cap_has(m["caps"], "thinking")
-        return True
-
-    # ---------- интерпретатор: стриминг + полный вывод + история ----------
-    def _exec_inline(self, lang, code, idx):
-        mode = str(self.st.get("code_exec", "off")).lower()
-        if mode == "off" or not (code or "").strip():
-            return False
-        preview = code if len(code) <= 700 else code[:700] + "\n…"
-        print(f"\n{GRAY}🧾 [интерпретатор] блок #{idx} · язык={lang} · подхватил код:{RESET}")
-        print(preview)
-        do = (mode == "auto")
-        if mode == "ask":
-            a = input(f"▶ Выполнить блок #{idx} ({lang}) на твоём ПК? (y/N): ").strip().lower()
-            do = (a == "y")
-        if not do:
-            print(f"{GRAY}🧾 [интерпретатор] блок #{idx} пропущен (ты не разрешил запуск){RESET}")
-            return True
-        print(f"{GRAY}🖥 [интерпретатор] блок #{idx}: выполняю {lang} — стримлю вывод в реальном времени "
-              f"(таймаут {self.st.get('exec_timeout')}с)…{RESET}", flush=True)
-
-        live = []
-        def on_line(stream, text):
-            live.append((stream, text))
-            if stream == "stderr":
-                print(f"{RED}[stderr]{RESET} {text}", flush=True)
-            else:
-                print(f"{GRAY}[stdout]{RESET} {text}", flush=True)
-
-        rc, full_out, full_err, err = run_code_stream(
-            lang, code, int(self.st.get("exec_timeout", 30)), on_line=on_line)
-        if err:
-            print(f"⚠️ [интерпретатор] блок #{idx}: {err}")
-
-        # ===== полный собранный вывод («который был») =====
-        print(f"{GRAY}📜 [интерпретатор] блок #{idx} — полный вывод, который был:{RESET}")
-        shown = False
-        if full_out:
-            disp = full_out if len(full_out) <= EXEC_SHOW_LIMIT else full_out[:EXEC_SHOW_LIMIT] + "\n…(обрезано, полный в /logs)"
-            print(f"{GRAY}── stdout ──{RESET}")
-            print(disp)
-            shown = True
-        if full_err:
-            disp = full_err if len(full_err) <= EXEC_SHOW_LIMIT else full_err[:EXEC_SHOW_LIMIT] + "\n…(обрезано, полный в /logs)"
-            print(f"{RED}── stderr ──{RESET}")
-            print(disp)
-            shown = True
-        if not shown:
-            print("(программа завершилась без вывода)")
-        if rc is not None:
-            print(f"{GRAY}🖥 [интерпретатор] блок #{idx} завершён · код возврата {rc}{RESET}")
-
-        # ===== история запусков =====
-        rec = {"n": idx, "lang": lang, "code": code, "rc": rc,
-               "stdout": full_out, "stderr": full_err, "err": err,
-               "live": live, "time": int(time.time())}
-        self.exec_log.append(rec)
-        print(f"{GRAY}🖥 [интерпретатор] закончил — продолжаю ответ модели "
-              f"(запись №{len(self.exec_log)} в /logs){RESET}\n", flush=True)
-        return True
-
-    # ---------- медиа-модели ----------
-    MEDIA_MARKERS = {
-        "t2i": ("image", "t2i", "picture", "photo", "draw", "flux", "edit", "wan"),
-        "t2v": ("video", "t2v", "movie", "clip", "animate", "sora", "veo", "wan",
-                "happy", "horse", "i2v"),
-    }
-    MEDIA_CAPS = {"t2i": ("image", "vision"), "t2v": ("video",)}
-
-    def pick_media_model(self, kind):
-        if not self.models:
-            self.load_models()
-        mk = self.MEDIA_MARKERS[kind]
-        ck = self.MEDIA_CAPS[kind]
-        filt = [m for m in self.models
-                if any(k in m["id"].lower() or k in m["name"].lower() for k in mk)
-                or any(self._cap_has(m["caps"], c) for c in ck)]
+            if input(f"⚠️ '{a}' нет. Поставить? (y/n): ").strip().lower()=="y": return a
+    MEDIA_MARKERS={"t2i":("image","t2i","picture","photo","draw","flux","wan"),
+     "t2v":("video","t2v","movie","clip","animate","wan","happy","horse","i2v")}
+    def pick_media_model(self,kind):
+        if not self.models: self.load_models()
+        mk=self.MEDIA_MARKERS[kind]; ck="video" if kind=="t2v" else "vision"
+        filt=[m for m in self.models if any(k in m["id"].lower() or k in m["name"].lower() for k in mk) or self._cap(m["id"],ck)]
         if filt:
-            print(f"\n🎯 Подходящие модели для {kind}:")
-            for i, m in enumerate(filt, 1):
-                print(f"{i:>3}. {m['name']}  [{m['id']}]")
-            ans = input("Номер (или id вручную, Enter=общий список): ").strip()
-            if ans.isdigit() and 1 <= int(ans) <= len(filt):
-                return filt[int(ans) - 1]["id"]
-            if ans:
-                return ans
+            print(f"\n🎯 для {kind}:")
+            for i,m in enumerate(filt,1): print(f"{i:>3}. {m['name']} [{m['id']}]")
+            a=input("Номер/id (Enter=общий): ").strip()
+            if a.isdigit() and 1<=int(a)<=len(filt): return filt[int(a)-1]["id"]
+            if a: return a
         return self._pick()
-
-    def prepare_media(self, kind):
-        key = "model_image" if kind == "t2i" else "model_video"
-        cur = self.st.get(key) or ""
+    def prepare_media(self,kind):
+        key="model_image" if kind=="t2i" else "model_video"; cur=self.st.get(key) or ""
         if not cur:
-            cur = self.pick_media_model(kind)
-            if not cur:
-                return None, {}
-            self.st[key] = cur
-            save_settings(self.st)
-            print(f"🔁 Модель {kind} запомнена: {cur}")
-        params = {}
-        if kind == "t2v":
-            m_in = input(f"Модель видео [{cur}] (Enter=оставить): ").strip()
-            if m_in and m_in != cur:
-                cur = m_in
-                self.st[key] = cur
-                save_settings(self.st)
-            dd = self.st.get("video_duration", 5)
-            d_in = input(f"Длительность, сек [{dd}]: ").strip()
-            duration = int(d_in) if d_in.isdigit() else int(dd)
-            self.st["video_duration"] = duration
-            save_settings(self.st)
-            ratio = input("Соотношение сторон [16:9]: ").strip() or "16:9"
-            params = {"duration": duration, "ratio": ratio}
+            cur=self.pick_media_model(kind)
+            if not cur: return None,{}
+            self.st[key]=cur; save_settings(self.st); print(f"🔁 {kind}: {cur}")
+        params={}
+        if kind=="t2v":
+            mi=input(f"Модель видео [{cur}]: ").strip()
+            if mi and mi!=cur: cur=mi; self.st[key]=cur; save_settings(self.st)
+            dd=self.st.get("video_duration",5); di=input(f"Длительность [{dd}]: ").strip()
+            du=int(di) if di.isdigit() else int(dd); self.st["video_duration"]=du; save_settings(self.st)
+            params={"duration":du,"ratio":input("Соотношение [16:9]: ").strip() or "16:9"}
         else:
-            m_in = input(f"Модель картинок [{cur}] (Enter=оставить): ").strip()
-            if m_in and m_in != cur:
-                cur = m_in
-                self.st[key] = cur
-                save_settings(self.st)
-            ratio = input("Соотношение/размер [1:1]: ").strip() or "1:1"
-            params = {"ratio": ratio}
-        return cur, params
-
-    # ---------- ключи ----------
+            mi=input(f"Модель картинок [{cur}]: ").strip()
+            if mi and mi!=cur: cur=mi; self.st[key]=cur; save_settings(self.st)
+            params={"ratio":input("Соотношение [1:1]: ").strip() or "1:1"}
+        return cur,params
     def validate(self):
-        if not self.token or not self.cookie:
-            return False, "ключи пустые"
+        if not self.token or not self.cookie: return False,"ключи пустые"
         try:
-            r = requests.get(BASE + "/api/v1/auths/", headers=self.headers(),
-                             timeout=15, verify=VERIFY)
-            if r.status_code == 200:
+            r=requests.get(BASE+"/api/v1/auths/",headers=self.headers(),timeout=15,verify=VERIFY)
+            if r.status_code==200:
                 try:
-                    d = r.json()
-                    who = d.get("email") or d.get("name") or d.get("id") or "ок"
-                    return True, f"пользователь: {who}"
-                except ValueError:
-                    return False, "ответ не JSON (WAF/капча)"
-            if r.status_code == 401:
-                return False, "токен протух или неверен (HTTP 401)"
-            e = self.parse_error(r)
-            return False, f"[{e.error_id}] {e.error_text}"
-        except requests.exceptions.RequestException as e:
-            return False, f"проблема сети: {e}"
-
-    # ---------- ошибки ----------
-    def parse_error(self, resp):
-        status = getattr(resp, "status_code", None)
-        err_id, err_text = "UNKNOWN", ""
-        body = getattr(resp, "text", "") or ""
+                    d=r.json(); return True,f"пользователь: {d.get('email') or d.get('id') or 'ок'}"
+                except ValueError: return False,"не JSON (WAF)"
+            if r.status_code==401: return False,"токен протух (401)"
+            if is_captcha_payload(r.text): return False,"WAF-капча — реши в chat.qwen.ai и /key"
+            e=self.parse_error(r); return False,f"[{e.error_id}] {e.error_text}"
+        except requests.exceptions.RequestException as e: return False,f"сеть: {e}"
+    def parse_error(self,resp):
+        status=getattr(resp,"status_code",None); eid,et="UNKNOWN",""; body=getattr(resp,"text","") or ""
         try:
-            data = resp.json()
-            if isinstance(data, dict):
-                if isinstance(data.get("error"), dict):
-                    e = data["error"]
-                    err_id = e.get("code") or e.get("id") or e.get("type") or "UNKNOWN"
-                    err_text = e.get("message") or e.get("detail") or str(e)
-                elif data.get("success") is False:
-                    err_id = data.get("error_code") or data.get("code") or "UNKNOWN"
-                    err_text = data.get("error_message") or data.get("message") or str(data)
-                elif "ret" in data:
-                    ret = data["ret"]
-                    err_id = ret[0] if isinstance(ret, list) and ret else "UNKNOWN"
-                    err_text = "; ".join(map(str, ret))
-                    if isinstance(data.get("data"), dict) and data["data"].get("url"):
-                        err_text += " | капча: " + data["data"]["url"]
-                elif "code" in data or "message" in data:
-                    err_id = str(data.get("code") or "UNKNOWN")
-                    err_text = str(data.get("message") or data)
-                else:
-                    err_text = str(data)[:300]
-        except (ValueError, AttributeError):
-            err_text = body[:300] if body else "(пустой ответ)"
-            m = re.search(r'(request[_-]?id|trace[_-]?id)["\s:=]+([a-zA-Z0-9\-_]+)', body, re.I)
-            if m:
-                err_id = m.group(2)
-        if err_id == "UNKNOWN":
-            err_id = (getattr(resp, "headers", {}) or {}).get("x-request-id", "UNKNOWN")
-        return QwenError(err_id, err_text, status)
-
-    def print_error(self, e):
-        print("\n" + "!" * 60)
-        print("❌ ОШИБКА")
-        print(f"   ID:    {e.error_id}")
-        print(f"   Текст: {e.error_text}")
-        if e.status:
-            print(f"   HTTP:  {e.status}")
-        print("!" * 60 + "\n")
-
-    # ---------- капча ----------
-    def handle_captcha(self, err):
-        print("\n" + "=" * 60)
-        print("🧩 КАПЧА! Ссылка:")
-        print(err.url)
-        print("=" * 60)
+            d=resp.json()
+            if isinstance(d,dict):
+                if isinstance(d.get("error"),dict):
+                    e=d["error"]; eid=e.get("code") or e.get("id") or "UNKNOWN"; et=e.get("message") or str(e)
+                elif d.get("success") is False:
+                    eid=d.get("error_code") or "UNKNOWN"; et=d.get("error_message") or str(d)
+                elif "ret" in d:
+                    ret=d["ret"]; eid=ret[0] if isinstance(ret,list) and ret else "UNKNOWN"; et="; ".join(map(str,ret))
+                    cu=extract_captcha(d)
+                    if cu: et+=" | капча: "+cu
+                elif "code" in d or "message" in d:
+                    eid=str(d.get("code") or "UNKNOWN"); et=str(d.get("message") or d)
+                else: et=str(d)[:300]
+        except (ValueError,AttributeError):
+            cu=captcha_url_from_text(body)
+            if cu: et="CAPTCHA: "+(cu if cu!="PUNISH_PAGE" else MAIN_CHAT)
+            else:
+                et=body[:300] or "(пусто)"
+                m=re.search(r'(request[_-]?id|trace[_-]?id)["\s:=]+([a-zA-Z0-9\-_]+)',body,re.I)
+                if m: eid=m.group(2)
+        if eid=="UNKNOWN": eid=(getattr(resp,"headers",{}) or {}).get("x-request-id","UNKNOWN")
+        return QwenError(eid,et,status)
+    def print_error(self,e):
+        print(f"\n{'!'*60}\n❌ ОШИБКА\n   ID: {e.error_id}\n   Текст: {e.error_text}")
+        if e.status: print(f"   HTTP: {e.status}")
+        print("!"*60+"\n")
+    def handle_captcha(self,url,require=False):
+        print(f"\n{'='*60}\n🧩 КАПЧА\n{'='*60}")
+        print(f"{CYAN}Открываю главный чат — реши капчу ТАМ.{RESET}")
+        try: webbrowser.open(MAIN_CHAT); print("✅ chat.qwen.ai")
+        except Exception: print(f"(вручную: {MAIN_CHAT})")
+        if require:
+            for _ in range(2):
+                n=input("➡ Свежая cookie (обязательно): ").strip()
+                if n: self.cookie=n; save_env(self.token,self.cookie); print("✅"); return "ok"
+            return "fail"
+        a=input("Решил? Enter=повтор, или вставь cookie: ").strip()
+        if a: self.cookie=a; save_env(self.token,self.cookie); print("✅")
+        return "ok"
+    def create_chat(self,_d=0):
+        mods=list(dict.fromkeys([m for m in (self.model_text,self.st.get("model_image"),self.st.get("model_video")) if m]))
         try:
-            webbrowser.open(err.url)
-            print("Открыл в браузере.")
-        except Exception:
-            print("(не удалось открыть браузер — открой ссылку вручную)")
-        print("Реши капчу во вкладке, затем скопируй СВЕЖУЮ cookie")
-        print("(F12 → Network → любой запрос → cookie:) и вставь ниже.")
-        print("Enter без ввода = оставить старую.")
-        new = input("Новая cookie: ").strip()
-        if new:
-            self.cookie = new
-            save_env(self.token, self.cookie)
-            print("✅ Cookie обновлена.")
-
-    # ---------- чат ----------
-    def create_chat(self):
-        mods = list(dict.fromkeys([m for m in
-                  (self.model_text, self.model_image, self.model_video) if m]))
-        try:
-            r = requests.post(f"{API}/chats/new",
-                              json={"title": "cmd", "models": mods or [self.model_text],
-                                    "chat_mode": "normal", "chat_type": "t2t",
-                                    "timestamp": int(time.time() * 1000)},
-                              headers=self.headers(), timeout=30, verify=VERIFY)
-            if r.status_code != 200:
+            r=requests.post(f"{API}/chats/new",json={"title":"cmd","models":mods or [self.model_text],
+             "chat_mode":"web_dev" if self.web_dev else "normal","chat_type":"t2t","timestamp":int(time.time()*1000)},
+             headers=self.headers(),timeout=30,verify=VERIFY)
+            if r.status_code!=200:
+                if is_captcha_payload(r.text): raise CaptchaError(captcha_url_from_text(r.text) or "PUNISH_PAGE")
                 raise self.parse_error(r)
-            data = r.json()
-            cap = extract_captcha(data)
-            if cap:
-                raise CaptchaError(cap)
-            cid = (data.get("data") or {}).get("id")
-            if not cid:
-                raise QwenError("NO_CHAT_ID", r.text[:200])
-            self.chat_id = cid
-            self.last_id = None
-            print(f"✅ Чат: {cid}  (текст: {self.model_text})")
-            return True
+            d=r.json(); cap=extract_captcha(d)
+            if cap: raise CaptchaError(cap)
+            cid=(d.get("data") or {}).get("id")
+            if not cid: raise QwenError("NO_CHAT_ID",r.text[:200])
+            self.chat_id=cid; self.last_id=None
+            print(f"✅ Чат: {cid}{' [🌐]' if self.web_dev else ''} ({self.model_text})"); return True
         except CaptchaError as e:
-            self.handle_captcha(e)
-            return self.create_chat()
-        except QwenError as e:
-            self.print_error(e); return False
-        except requests.exceptions.RequestException as e:
-            self.print_error(QwenError("NETWORK_ERROR", str(e))); return False
-
-    # ---------- история / списки ----------
-    def _history_msgs(self, chat_id=None):
-        cid = chat_id or self.chat_id
-        if not cid:
-            return []
+            if _d>=2: self.print_error(QwenError("CAPTCHA_LOOP","обнови cookie /key")); return False
+            if self.handle_captcha(e.url,require=(_d>=1))=="fail": return False
+            return self.create_chat(_d+1)
+        except QwenError as e: self.print_error(e); return False
+        except requests.exceptions.RequestException as e: self.print_error(QwenError("NETWORK",str(e))); return False
+    def _history_msgs(self):
         try:
-            r = requests.get(f"{API}/chats/{cid}", headers=self.headers(),
-                             timeout=30, verify=VERIFY)
-        except Exception:
-            return []
-        if r.status_code != 200:
-            return []
-        data = r.json().get("data") or {}
-        msgs = (data.get("chat") or {}).get("messages") or {}
-        if isinstance(msgs, dict):
-            msgs = list(msgs.values())
-        msgs.sort(key=lambda m: m.get("timestamp") or 0)
-        return msgs
-
-    def _msg_text(self, m):
-        parts = [p["content"] for p in (m.get("content_list") or [])
-                 if p.get("content") and p.get("phase") in (None, "answer")]
-        return "".join(parts) or (m.get("content") if isinstance(m.get("content"), str) else "")
-
+            r=requests.get(f"{API}/chats/{self.chat_id}",headers=self.headers(),timeout=30,verify=VERIFY)
+            if r.status_code!=200: return []
+            msgs=(r.json().get("data") or {}).get("chat",{}).get("messages") or {}
+            if isinstance(msgs,dict): msgs=list(msgs.values())
+            msgs.sort(key=lambda m:m.get("timestamp") or 0); return msgs
+        except Exception: return []
     def refresh_last_id(self):
-        try:
-            msgs = self._history_msgs()
-            if msgs:
-                self.last_id = msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")
-        except Exception:
-            pass
-
-    def last_answer_from_history(self):
-        try:
-            for m in reversed(self._history_msgs()):
-                if m.get("role") == "assistant":
-                    txt = self._msg_text(m)
-                    if txt:
-                        return txt
-        except Exception:
-            pass
+        m=self._history_msgs()
+        if m: self.last_id=m[-1].get("id") or m[-1].get("messageId") or m[-1].get("fid")
+    def last_answer_after(self,ts):
+        for m in reversed(self._history_msgs()):
+            if (m.get("timestamp") or 0)<=ts: break
+            if m.get("role")=="assistant":
+                parts=[p["content"] for p in (m.get("content_list") or []) if p.get("content") and p.get("phase") in (None,"answer")]
+                t="".join(parts) or (m.get("content") if isinstance(m.get("content"),str) else "")
+                if t: return t
         return None
-
-    def media_from_history(self):
-        try:
-            for m in reversed(self._history_msgs()):
-                if m.get("role") == "assistant":
-                    acc = []
-                    walk_urls(m.get("content_list"), acc)
-                    walk_urls(m.get("content"), acc)
-                    walk_urls(m.get("extra"), acc)
-                    cand = media_urls_only(acc)
-                    if cand:
-                        return cand
-        except Exception:
-            pass
+    def media_from_history_after(self,ts,kind):
+        for m in reversed(self._history_msgs()):
+            if m.get("role")!="assistant": continue
+            if (m.get("timestamp") or 0)<=ts: break
+            acc=[]; walk_urls(m.get("content_list"),acc); walk_urls(m.get("content"),acc); walk_urls(m.get("extra"),acc)
+            c=media_urls_for(acc,kind)
+            if c: return c
         return []
 
-    def list_chats(self):
+    def _stream_once(self,body):
+        set_busy(True)
+        res={"answer":[],"sources":[],"urls":[],"raw":[],"sbuf":[]}
         try:
-            r = requests.get(f"{API}/chats/", params={"page": 1},
-                             headers=self.headers(), timeout=30, verify=VERIFY)
-            if r.status_code != 200:
+            r=requests.post(f"{API}/chat/completions?chat_id={self.chat_id}",json=body,
+                headers=self.headers(sse=True),stream=True,timeout=(10,600),verify=VERIFY)
+            if r.status_code!=200:
+                if is_captcha_payload(r.text): raise CaptchaError(captcha_url_from_text(r.text) or "PUNISH_PAGE")
                 raise self.parse_error(r)
-            data = r.json()
-        except QwenError as e:
-            self.print_error(e); return []
-        except Exception as e:
-            print(f"⚠️ Чаты не загрузились: {e}"); return []
-        cands = []
-        def find(o):
-            if isinstance(o, list):
-                if o and isinstance(o[0], dict) and ("id" in o[0] or "title" in o[0]):
-                    cands.append(o)
-                else:
-                    for x in o:
-                        find(x)
-            elif isinstance(o, dict):
-                for v in o.values():
-                    find(v)
-        find(data)
-        best = max(cands, key=lambda l: sum(1 for m in l if isinstance(m, dict) and m.get("id")), default=[])
-        out = []
-        for m in best:
-            if isinstance(m, dict) and m.get("id"):
-                out.append({"id": m["id"], "title": m.get("title") or "без названия",
-                            "upd": m.get("updated_at") or m.get("timestamp") or 0})
-        out.sort(key=lambda x: x["upd"] or 0, reverse=True)
-        self.chat_list = out
-        return out
-
-    def show_chats(self):
-        lst = self.list_chats()
-        if not lst:
-            print("⚠️ Чатов нет или не удалось загрузить.")
-            return False
-        print(f"\n📂 Твои чаты ({len(lst)}):")
-        for i, c in enumerate(lst, 1):
-            upd = ""
-            try:
-                if c["upd"]:
-                    upd = time.strftime("%d.%m %H:%M", time.localtime(c["upd"] / 1000 if c["upd"] > 1e12 else c["upd"]))
-            except Exception:
-                pass
-            star = " ★" if c["id"] == self.chat_id else ""
-            print(f"{i:>3}. {c['title'][:48]}{star}  {upd}  [{c['id'][:8]}…]")
-        print("Войти: /open <номер | id | часть названия>")
-        return True
-
-    def open_chat(self, sel):
-        lst = self.chat_list or self.list_chats()
-        if not lst:
-            print("⚠️ Нет чатов.")
-            return False
-        cid = None
-        if sel.isdigit():
-            i = int(sel) - 1
-            if 0 <= i < len(lst):
-                cid = lst[i]["id"]
-            else:
-                print("⚠️ Нет такого номера.")
-                return False
-        else:
-            exact = [c for c in lst if c["id"] == sel or c["id"].startswith(sel)]
-            if len(exact) == 1:
-                cid = exact[0]["id"]
-            else:
-                low = sel.lower()
-                hits = [c for c in lst if low in (c["title"] or "").lower()]
-                if len(hits) == 1:
-                    cid = hits[0]["id"]
-                elif hits:
-                    print("Несколько совпадений:")
-                    for h in hits:
-                        print(f"   {h['id'][:8]}…  {h['title'][:40]}")
-                    return False
-        if not cid:
-            print("⚠️ Чат не найден.")
-            return False
-        self.chat_id = cid
-        self.last_id = None
-        title = next((c["title"] for c in lst if c["id"] == cid), cid[:8])
-        msgs = self._history_msgs(cid)
-        print(f"\n📜 Вошёл в чат: {title}  ({len(msgs)} сообщений)")
-        for m in msgs[-8:]:
-            role = m.get("role", "?")
-            txt = self._msg_text(m).replace("\n", " ")
-            icon = {"user": "🧑", "assistant": "🤖"}.get(role, "•")
-            print(f"  {icon} {role}: {txt[:110]}" + ("…" if len(txt) > 110 else ""))
-        if msgs:
-            self.last_id = msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")
-            mm = msgs[-1].get("models")
-            if mm:
-                print(f"  🔧 модель чата: {mm[0]} (текущая: {self.model_text}) — /model <id> чтобы сменить")
-        print("Продолжай писать — диалог идёт в этом чате. /new — новый чат.\n")
-        return True
-
-    def show_history(self, n=10):
-        msgs = self._history_msgs()
-        if not msgs:
-            print("⚠️ История пуста.")
-            return
-        print(f"\n📜 История чата (последние {min(n, len(msgs))}):")
-        for m in msgs[-n:]:
-            role = m.get("role", "?")
-            txt = self._msg_text(m).replace("\n", " ")
-            icon = {"user": "🧑", "assistant": "🤖"}.get(role, "•")
-            print(f"  {icon} {role}: {txt[:140]}" + ("…" if len(txt) > 140 else ""))
-
-    # ---------- история запусков интерпретатора ----------
-    def show_exec_logs(self):
-        if not self.exec_log:
-            print("📜 История запусков интерпретатора пуста.")
-            return
-        print(f"\n📜 История запусков интерпретатора ({len(self.exec_log)}):")
-        for pos, e in enumerate(self.exec_log, 1):
-            rcs = f"rc={e['rc']}" if e['rc'] is not None else ("ошибка/таймаут" if e['err'] else "?")
-            size = len(e['stdout']) + len(e['stderr'])
-            tm = time.strftime('%H:%M:%S', time.localtime(e['time']))
-            print(f"  №{pos:>2} · блок#{e['n']} · {e['lang']:<10} · {rcs} · вывод {size} симв. · {tm}")
-        print("Подробно: /log <№>   Очистить: /clearlogs")
-
-    def show_exec_log(self, sel):
-        try:
-            pos = int(sel)
-        except ValueError:
-            print("⚠️ Укажи номер записи цифрой (смотри /logs).")
-            return
-        if not (1 <= pos <= len(self.exec_log)):
-            print("⚠️ Нет такой записи.")
-            return
-        e = self.exec_log[pos - 1]
-        print(f"\n📜 Запись №{pos} · блок#{e['n']} · {e['lang']} · rc={e['rc']}")
-        print(f"{GRAY}── код ──{RESET}")
-        print(e["code"])
-        if e["stdout"]:
-            print(f"{GRAY}── stdout (полный, который был) ──{RESET}")
-            print(e["stdout"])
-        if e["stderr"]:
-            print(f"{RED}── stderr (полный, который был) ──{RESET}")
-            print(e["stderr"])
-        if e["err"]:
-            print(f"⚠️ {e['err']}")
-        if not e["stdout"] and not e["stderr"] and not e["err"]:
-            print("(программа завершилась без вывода)")
-
-    # ---------- отправка ----------
-    def send(self, text, chat_type="t2t"):
-        if not self.chat_id:
-            self.print_error(QwenError("NO_CHAT", "чат не создан")); return None
-
-        media_params = {}
-        if chat_type == "t2t":
-            model_used = self.model_text
-            searching = self.search
-        else:
-            model_used, media_params = self.prepare_media(chat_type)
-            if not model_used:
-                self.print_error(QwenError("NO_MEDIA_MODEL",
-                                           f"не выбрана модель для {chat_type} (меню /settings)"))
-                return None
-            searching = False
-
-        blocks_on = self.thinking and chat_type == "t2t" and self._blocks_enabled(model_used)
-
-        ts = int(time.time() * 1000)
-        pid = self.last_id
-        feat = {"output_schema": "phase",
-                "thinking_enabled": self.thinking and chat_type == "t2t"}
-        msg = {
-            "fid": str(uuid.uuid4()), "parentId": pid,
-            "childrenIds": [str(uuid.uuid4())], "role": "user", "content": text,
-            "user_action": "chat" if chat_type == "t2t" else "image",
-            "files": [], "timestamp": ts, "models": [model_used],
-            "chat_type": chat_type,
-            "feature_config": feat,
-            "extra": {"meta": {"subChatType": chat_type}},
-            "sub_chat_type": chat_type, "parent_id": pid,
-        }
-        body = {"stream": True, "incremental_output": True, "chat_id": self.chat_id,
-                "chat_mode": "normal", "model": model_used, "parent_id": pid,
-                "messages": [msg], "timestamp": ts}
-
-        # нативный поиск Qwen — серверные флаги (локального DuckDuckGo больше нет)
-        if searching:
-            msg["web_search"] = True
-            msg["enable_search"] = True
-            body["enable_search"] = True
-            body["web_search"] = True
-            feat["search_enabled"] = True
-            feat["web_search"] = True
-            feat["enable_search"] = True
-
-        if media_params:
-            meta = msg["extra"]["meta"]
-            for k, v in media_params.items():
-                if v is None:
-                    continue
-                msg[k] = v
-                meta[k] = v
-                feat[k] = v
-
-        try:
-            r = requests.post(f"{API}/chat/completions?chat_id={self.chat_id}",
-                              json=body, headers=self.headers(sse=True),
-                              stream=True, timeout=(10, 600), verify=VERIFY)
-            if r.status_code != 200:
-                raise self.parse_error(r)
-
-            answer, sources, urls, raw_lines = [], [], [], []
-            search_buf = []
-            service, status = [], []
-            mode = None
-            shown_search = False
-            block_no, cur_phase, think_buf = 0, None, ""
-            think_code_seen = False
-            answer_buf = ""
-            executed_spans = set()
-            exec_count = 0
-            struct_seen = set()
-
-            def open_block(ph):
-                nonlocal block_no, cur_phase, think_buf
-                block_no += 1
-                cur_phase = ph
-                think_buf = ""
-                print(f"\n{GRAY}┌─ 💭 [{block_no}] {ph or 'thinking'} ─{RESET}", flush=True)
-
-            def maybe_mark_think_code(t):
-                nonlocal think_code_seen
-                if not think_code_seen and ('```' in t or re.search(r'\b(import|def|print|subprocess|requests)\b', t)):
-                    think_code_seen = True
-
-            label = {"t2t": "Qwen: ", "t2i": "🎨 Картинка: ", "t2v": "🎬 Видео: "}[chat_type]
-            print(label, end="", flush=True)
-
+            mode=None; shown=False
             for line in r.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
-                raw_lines.append(line)
-                s = line[5:].strip() if line.startswith("data:") else line.strip()
-                if not s or s == "[DONE]":
-                    continue
-                try:
-                    evt = json.loads(s)
-                except ValueError:
-                    continue
-                if isinstance(evt, dict):
-                    cap = extract_captcha(evt)
-                    if cap:
-                        raise CaptchaError(cap)
+                if not line: continue
+                res["raw"].append(line)
+                s=line[5:].strip() if line.startswith("data:") else line.strip()
+                if not s or s=="[DONE]": continue
+                if is_captcha_payload(s): raise CaptchaError(captcha_url_from_text(s) or "PUNISH_PAGE")
+                try: evt=json.loads(s)
+                except ValueError: continue
+                if isinstance(evt,dict):
+                    cap=extract_captcha(evt)
+                    if cap: raise CaptchaError(cap)
                     if evt.get("ret") or evt.get("error"):
-                        raise self.parse_error(type("R", (), {
-                            "status_code": 200, "text": s, "headers": {},
-                            "json": lambda e=evt: e})())
-
-                collect_sources(evt, sources)
-                ph = phase_of(evt)
-
-                if chat_type != "t2t":
-                    acc = walk_urls(evt, [])
-                    cand = media_urls_only(acc)
-                    if cand:
-                        urls += cand
-                        continue
-                    txt = collect_text(evt)
-                    if not txt:
-                        continue
-                    if is_service(txt):
-                        print(f"\nℹ️ {txt}", flush=True)
-                        service.append(txt)
-                    elif is_status(txt):
-                        print(f"\n⏳ {txt[:120]}", flush=True)
-                        status.append(txt)
-                    else:
-                        print(f"\n• {txt[:120]}", flush=True)
-                        status.append(txt)
-                    continue
-
-                # нативная фаза поиска Qwen
+                        raise self.parse_error(type("R",(),{"status_code":200,"text":s,"headers":{},"json":lambda e=evt:e})())
+                collect_sources(evt,res["sources"]); ph=phase_of(evt)
                 if any(k in ph for k in SEARCH_PHASES):
-                    if not shown_search:
-                        print(f"\n{GRAY}🔍 [нативный поиск Qwen] выполняется…{RESET}", flush=True)
-                        shown_search = True
-                    txt = collect_text(evt)
-                    if txt:
-                        search_buf.append(txt)
-                        print(f"{GRAY}{txt}{RESET}", end="", flush=True)
+                    if not shown: print(f"\n{GRAY}🔍 ищу в интернете...{RESET}",flush=True); shown=True
+                    t=collect_text(evt)
+                    if t: res["sbuf"].append(t); print(f"{GRAY}{t}{RESET}",end="",flush=True)
                     continue
-
-                pieces = extract_pieces(evt)
-                if not pieces:
-                    raw_lines.append(s)
-                for kind, txt in pieces:
-                    if kind == "think":
-                        maybe_mark_think_code(txt)
-                        if blocks_on:
-                            new_block = (ph != cur_phase) or \
-                                         (think_buf.endswith("\n") and STEP_RE.match(txt))
-                            if new_block:
-                                open_block(ph)
-                            print(f"{GRAY}{txt}{RESET}", end="", flush=True)
-                            think_buf += txt
-                        else:
-                            if mode != "think":
-                                print(f"\n{GRAY}💭 [рассуждение]{RESET}", flush=True)
-                                mode = "think"
-                            print(f"{GRAY}{txt}{RESET}", end="", flush=True)
+                pieces=extract_pieces(evt)
+                if not pieces: res["raw"].append(s)
+                for kind,txt in pieces:
+                    if kind=="think":
+                        if mode!="think": print(f"\n{GRAY}💭{RESET}",flush=True); mode="think"
+                        print(f"{GRAY}{txt}{RESET}",end="",flush=True)
                     else:
-                        # ===== ОТВЕТ: печать + немедленный запуск закрытых блоков кода =====
-                        if blocks_on and block_no:
-                            print(f"{GRAY}└─{RESET}", flush=True)
-                            block_no = 0
-                        if mode == "think":
-                            print(f"\n{RESET}💬 ", end="", flush=True)
-                        elif blocks_on:
-                            print(f"\n{RESET}💬 ", end="", flush=True)
-                        mode = "answer"
-                        print(txt, end="", flush=True)
-                        answer.append(txt)
-                        answer_buf += txt
-                        if '`' in txt:
-                            for m in CODE_RE.finditer(answer_buf):
-                                span = (m.start(), m.end())
-                                if span in executed_spans:
-                                    continue
-                                executed_spans.add(span)
-                                lang = (m.group(1) or "txt").strip().lower()
-                                code = m.group(2).rstrip("\n")
-                                if code.strip():
-                                    exec_count += 1
-                                    self._exec_inline(lang, code, exec_count)
-                        for lang, code in extract_struct_code(evt):
-                            key = (lang, code.strip()[:200])
-                            if key in struct_seen or not code.strip():
-                                continue
-                            struct_seen.add(key)
-                            exec_count += 1
-                            self._exec_inline(lang, code, exec_count)
-            print("\n")
+                        if mode=="think": print(f"\n{RESET}💬 ",end="",flush=True)
+                        mode="answer"; print(txt,end="",flush=True); res["answer"].append(txt)
+            return res
+        finally:
+            set_busy(False)
 
-            self.refresh_last_id()
+    def screen_ask(self,user_text,image_url=None):
+        if not self.chat_id: return ""
+        ts=int(time.time()*1000); pid=self.last_id
+        text=f"{VOICE_HINT}\n\nПользователь: {user_text}"
+        files=[image_file_obj(image_url,"screen.jpg")] if image_url else []
+        msg={"fid":str(uuid.uuid4()),"parentId":pid,"childrenIds":[str(uuid.uuid4())],"role":"user",
+         "content":text,"user_action":"chat","files":files,"timestamp":ts,"models":[self.model_text],
+         "chat_type":"t2t","feature_config":{"output_schema":"phase","thinking_enabled":False},
+         "extra":{"meta":{"subChatType":"t2t"}},"sub_chat_type":"t2t","parent_id":pid}
+        body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,"chat_mode":"normal",
+         "model":self.model_text,"parent_id":pid,"messages":[msg],"timestamp":ts}
+        try:
+            res=self._stream_once(body)
+            self.refresh_last_id(); return "".join(res["answer"]) or "".join(res["sbuf"])
+        except CaptchaError:
+            return ""
+        except Exception:
+            return ""
 
-            # ===== МЕДИА =====
-            if chat_type != "t2t":
-                if urls:
-                    urls = list(dict.fromkeys(urls))
-                    print("✅ Готово! Ссылки:")
-                    for u in urls:
-                        print("  ", u)
-                    save_media(urls, "video" if chat_type == "t2v" else "image",
-                               self.st["auto_save"], self.st["media_dir"])
-                    return urls
-                if service:
-                    print("❌ Генерация не выполнена (сервисное сообщение от сервера):")
-                    for t in dict.fromkeys(service):
-                        print("   ℹ️", t)
-                    return None
-                total = int(self.st["media_wait_sec"])
-                tries = max(1, total // POLL_SEC)
-                print(f"⏳ Ссылок в стриме нет — жду результат в истории (до {total} сек)",
-                      end="", flush=True)
-                for _ in range(tries):
-                    time.sleep(POLL_SEC)
-                    hist = self.media_from_history()
-                    if hist:
-                        urls = hist
-                        break
-                    print(".", end="", flush=True)
+    def send(self,text,chat_type="t2t",_d=0,image_url=None,look_allowed=True):
+        if not self.chat_id: self.print_error(QwenError("NO_CHAT","чат не создан")); return None
+        maxw=int(self.st.get("screen_max_width",1280)); qual=int(self.st.get("screen_jpeg_quality",75))
+        atts,clean=parse_attachments(text); media_params={}
+        searching=False
+        if chat_type=="t2t":
+            model=self.model_text; searching=self.search
+        else:
+            model,media_params=self.prepare_media(chat_type)
+            if not model: self.print_error(QwenError("NO_MEDIA",f"нет модели {chat_type}")); return None
+        # ===== ПОИСК: сначала режим search, если пусто — фолбэк t2t с флагами =====
+        base_eff="web_dev" if (self.web_dev and chat_type=="t2t") else chat_type
+        mcp=[]
+        caps=self.model_caps.get(model,{})
+        if searching:
+            if "fire-crawl" in caps.get("mcp",[]): mcp=["fire-crawl"]
+            attempts=[("search",["plain"]),(base_eff,["plain"])]
+        elif chat_type=="t2t" and image_url:
+            attempts=[(base_eff,["files","contentlist"])]
+        else:
+            attempts=[(base_eff,["plain"])]
+        if self.web_dev and chat_type=="t2t":
+            clean=f"[WEB DEV] {WEBDEV_HINT}\n\n{clean}"
+        elif chat_type=="t2t":
+            clean=f"{clean}\n\n[{TEXT_HINT}]"
+        ts=int(time.time()*1000)
+        final=""; sources=[]; urls=[]; raw=[]
+        for ai,(eff,formats) in enumerate(attempts):
+            pid=self.last_id
+            feat={"output_schema":"phase","thinking_enabled":self.thinking and chat_type=="t2t"}
+            if self.web_dev and chat_type=="t2t": feat["web_dev"]=True; feat["artifacts"]=True
+            if searching: feat["search_enabled"]=True; feat["enable_search"]=True
+            extra_files=[]
+            for p in atts:
+                try: extra_files.append(image_file_obj(image_data_url_from_file(p,maxw,qual),os.path.basename(p))); print(f"📎 {p}")
+                except Exception as e: print(f"⚠️ {p}: {e}")
+            for fmt in formats:
+                files=list(extra_files)
+                if fmt=="files": files.append(image_file_obj(image_url,"screen.jpg"))
+                content=[{"type":"text","text":clean},{"type":"image_url","image_url":{"url":image_url}}] if fmt=="contentlist" else clean
+                msg={"fid":str(uuid.uuid4()),"parentId":pid,"childrenIds":[str(uuid.uuid4())],"role":"user",
+                 "content":content,"user_action":"chat" if chat_type=="t2t" else "image","files":files,
+                 "timestamp":ts,"models":[model],"chat_type":eff,"feature_config":feat,
+                 "extra":{"meta":{"subChatType":eff}},"sub_chat_type":eff,"parent_id":pid}
+                if searching: msg["web_search"]=True; msg["enable_search"]=True
+                if mcp: msg["mcp_tools"]=mcp
+                body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,
+                 "chat_mode":"web_dev" if (self.web_dev and chat_type=="t2t") else "normal",
+                 "model":model,"parent_id":pid,"messages":[msg],"timestamp":ts}
+                if searching: body["enable_search"]=True; body["web_search"]=True
+                if mcp: body["mcp_tools"]=mcp
+                if media_params:
+                    meta=msg["extra"]["meta"]
+                    for k,v in media_params.items():
+                        if v is not None: msg[k]=v; meta[k]=v; feat[k]=v
+                if chat_type!="t2t": self._pending_ts=ts
+                label={"t2t":("Qwen [🌐]: " if (self.web_dev) else ("Qwen [🔍]: " if searching else "Qwen: ")),
+                 "t2i":"🎨 ","t2v":"🎬 "}[chat_type]
+                print(label,end="",flush=True)
+                try:
+                    res=self._stream_once(body)
+                    print("\n")
+                    sources+=res["sources"]; raw=res["raw"]
+                    final="".join(res["answer"]) or "".join(res["sbuf"])
+                    if chat_type!="t2t":
+                        for ln in res["raw"]:
+                            urls+=media_urls_for(URL_RE.findall(ln),chat_type)
+                    if final or urls: break
+                    if fmt=="files": print(f"{GRAY}↻ files не прошёл — пробую content-список{RESET}")
+                except CaptchaError as e:
+                    print()
+                    if _d>=2: self.print_error(QwenError("CAPTCHA_LOOP","обнови cookie /key")); return None
+                    if self.handle_captcha(e.url,require=(_d>=1))=="fail": return None
+                    return self.send(text,chat_type,_d+1,image_url,look_allowed)
+                except QwenError as e:
+                    self.print_error(e); return None
+                except requests.exceptions.RequestException as e:
+                    self.print_error(QwenError("NETWORK",str(e))); return None
+            if final or urls: break
+            if searching and ai==0:
+                print(f"{GRAY}↻ режим search вернул пусто — пробую обычный чат с флагами поиска{RESET}")
+        self.refresh_last_id()
+        if chat_type!="t2t":
+            if not urls:
+                total=int(self.st["media_wait_sec"]); print(f"⏳ жду (до {total}с)...",end="",flush=True)
+                for _ in range(max(1,total//POLL_SEC)):
+                    time.sleep(POLL_SEC); h=self.media_from_history_after(self._pending_ts,chat_type)
+                    if h: urls=h; break
+                    print(".",end="",flush=True)
                 print()
-                if urls:
-                    urls = list(dict.fromkeys(urls))
-                    print("✅ Готово! Ссылки:")
-                    for u in urls:
-                        print("  ", u)
-                    save_media(urls, "video" if chat_type == "t2v" else "image",
-                               self.st["auto_save"], self.st["media_dir"])
-                else:
-                    self.print_error(QwenError("NO_URL",
-                                               f"результат не появился за {total} сек"))
-                return urls
-
-            # ===== ТЕКСТ / ПОИСК =====
-            final = "".join(answer)
-            if not final and search_buf:
-                final = "".join(search_buf)
-                print("💬 (текст взят из фазы поиска):")
-                print(final, "\n")
-            if not final:
-                fb = self.last_answer_from_history()
-                if fb:
-                    print("💬 (поток пуст, ответ из истории):")
-                    print(fb, "\n")
-                    final = fb
-                else:
-                    print("⚠️ Пусто. Сырые строки (диагностика):")
-                    print("\n".join(raw_lines[:8]) or "(ничего)")
-                    if searching:
-                        print("💡 Поиск включён, но ответа нет. Попробуй /search ещё раз "
-                              "или обнови cookie (капча могла съесть поиск).")
-                    return None
-
-            # нативные источники Qwen
-            if sources:
-                uniq, seen = [], set()
-                for s in sources:
-                    key = s.get("url") or s.get("title") or json.dumps(s, sort_keys=True)
-                    if key not in seen:
-                        seen.add(key)
-                        uniq.append(s)
-                print("📚 Источники Qwen:")
-                for s in uniq[:8]:
-                    title = (s.get("title") or s.get("url") or "")[:80]
-                    host = s.get("hostname") or ""
-                    print(f"  - {title}" + (f"  [{host}]" if host else ""))
-
-            # объяснение, если интерпретатор молчал из-за кода в рассуждении
-            if exec_count == 0 and think_code_seen and str(self.st.get("code_exec", "off")).lower() != "off":
-                print(f"{GRAY}ℹ️ [интерпретатор] код был внутри рассуждения модели — это её план, "
-                      f"а не готовый ответ; локально не запускаю. Исполняю только код из финального ответа.{RESET}")
-
-            # сохранение кода в файлы
-            if self.st.get("save_code_ask", True):
-                blocks = extract_code_blocks(final)
-                if blocks:
-                    offer_save_code(blocks, self.st.get("code_dir", "./code"))
-            return final
-        except CaptchaError as e:
-            print()
-            self.handle_captcha(e)
-            fb = self.last_answer_from_history()
+            if urls:
+                urls=list(dict.fromkeys(urls)); print("✅ ссылки:")
+                for u in urls: print("  ",u)
+                save_media(urls,"video" if chat_type=="t2v" else "image",self.st["auto_save"],self.st["media_dir"])
+            else:
+                if is_service(" ".join(raw)): print("❌ сервисное сообщение (кредиты/лимит)")
+                else: self.print_error(QwenError("NO_URL","нет результата"))
+            return urls
+        if not final:
+            fb=self.last_answer_after(ts)
             if fb:
-                print("💬 (ответ дочитан из истории после капчи):")
-                print(fb, "\n")
-                self.refresh_last_id()
-                return fb
-            return self.send(text, chat_type)
-        except QwenError as e:
-            self.print_error(e); return None
-        except requests.exceptions.RequestException as e:
-            self.print_error(QwenError("NETWORK_ERROR", str(e))); return None
+                print("💬 (из истории, новый ответ):"); print(fb,"\n"); final=fb
+            else:
+                print("⚠️ пусто."); print("\n".join(raw[:6]) or "(ничего)"); return None
+        if sources:
+            uniq,seen=[],set()
+            for s in sources:
+                k=s.get("url") or s.get("title") or json.dumps(s,sort_keys=True)
+                if k not in seen: seen.add(k); uniq.append(s)
+            if uniq:
+                print("📚 источники:")
+                for s in uniq[:8]:
+                    t=(s.get("title") or s.get("url") or "")[:80]; h=s.get("hostname") or ""
+                    print(f"  - {t}"+(f" [{h}]" if h else ""))
+        if look_allowed and chat_type=="t2t" and needs_look(final):
+            png,err=capture_screen(bool(self.st.get("screen_cursor",True)))
+            if png:
+                img=make_image_data_url(png,maxw,qual)
+                print(f"{GRAY}📸 ИИ попросила посмотреть — шлю скриншот следующим сообщением ({len(img)//1024} КБ){RESET}")
+                return self.send("Вот скриншот моего экрана сейчас. Посмотри и ответь по нему, без [LOOK].",
+                                 chat_type="t2t",_d=_d,image_url=img,look_allowed=False)
+        clean_final=final.replace("[LOOK]","").strip()
+        if self.st.get("speak_all",True) and clean_final:
+            speak(clean_final,self.st.get("screen_voice"),self.st.get("screen_tts_engine","auto"))
+        blocks=extract_code_blocks(final)
+        if blocks:
+            if self.web_dev:
+                sv=offer_save_code(blocks,self.st.get("web_dir","./web"),web_dev=True)
+                if sv: open_in_browser(sv)
+            else:
+                if self.st.get("save_code_ask",True): offer_save_code(blocks,self.st.get("code_dir","./code"))
+                maybe_run_code(blocks,self.st)
+        return final
 
-
-# ---------- меню настроек ----------
 def settings_menu(q):
     while True:
-        s = q.st
-        print("\n" + "=" * 58)
-        print("⚙️  НАСТРОЙКИ (config.json)")
-        print("=" * 58)
-        print(f" 1. Модель текста       : {s['model_text']}")
-        print(f" 2. Модель картинок     : {s['model_image'] or '— не выбрана'}")
-        print(f" 3. Модель видео        : {s['model_video'] or '— не выбрана'}")
-        print(f" 4. Длительность видео  : {s['video_duration']} сек")
-        print(f" 5. Рассуждения         : {'вкл' if s['thinking'] else 'выкл'}")
-        print(f" 6. Блоки рассуждения   : {s['reasoning_blocks']}  (auto/on/off)")
-        print(f" 7. Веб-поиск (натив.)  : {'вкл' if s['search'] else 'выкл'}")
-        print(f" 8. Интерпретатор кода  : {s['code_exec']}  (off/ask/auto)")
-        print(f" 9. Таймаут выполнения  : {s['exec_timeout']} сек")
-        print(f"10. Автосохранение медиа: {'вкл' if s['auto_save'] else 'выкл'}")
-        print(f"11. Папка медиа         : {s['media_dir']}")
-        print(f"12. Ожидание медиа      : {s['media_wait_sec']} сек")
-        print(f"13. Папка для кода      : {s['code_dir']}")
-        print(f"14. Спрашивать сохранение кода: {'вкл' if s['save_code_ask'] else 'выкл'}")
-        print(f"15. Версия SPA          : {s['spa_version']}")
-        print(f"16. bx-v                : {s['bx_v']}")
-        print(" 0. Выйти из меню")
-        c = input("\nПункт: ").strip()
-        if c == "0" or not c:
-            save_settings(s); return
-        if c == "1":
-            v = q._pick(cur=s["model_text"]);  s["model_text"] = v or s["model_text"]
-        elif c == "2":
-            v = q._pick(cur=s["model_image"]); s["model_image"] = v if v is not None else s["model_image"]
-        elif c == "3":
-            v = q._pick(cur=s["model_video"]); s["model_video"] = v if v is not None else s["model_video"]
-        elif c == "4":
-            try: s["video_duration"] = max(1, int(input("Секунды: ").strip()))
+        s=q.st
+        print(f"\n{'='*58}\n⚙️ НАСТРОЙКИ\n{'='*58}")
+        print(f" 1. Модель текста : {s['model_text']}")
+        print(f" 2. Модель картинок: {s['model_image'] or '—'}")
+        print(f" 3. Модель видео  : {s['model_video'] or '—'}")
+        print(f" 4. Длит. видео   : {s['video_duration']}с")
+        print(f" 5. Рассуждения   : {'вкл' if s['thinking'] else 'выкл'}")
+        print(f" 6. Веб-поиск     : {'вкл' if s['search'] else 'выкл'}")
+        print(f" 7. 🌐 Web Dev    : {'вкл' if s['web_dev'] else 'выкл'}")
+        print(f" 8. 🔊 Озвучка всех: {'вкл' if s['speak_all'] else 'выкл'}")
+        print(f" 9. Интерпретатор : {s['code_exec']}")
+        print(f"10. Таймаут exec  : {s['exec_timeout']}с")
+        print(f"11. Автосохранение: {'вкл' if s['auto_save'] else 'выкл'}")
+        print(f"12. Папка медиа   : {s['media_dir']}")
+        print(f"13. Ожидание медиа: {s['media_wait_sec']}с")
+        print(f"14. Папка кода    : {s['code_dir']}")
+        print(f"15. Папка web     : {s['web_dir']}")
+        print(f"16. SPA version   : {s['spa_version']}")
+        print(f"17. bx-v          : {s['bx_v']}")
+        print(f"{'—'*40}\n{CYAN}🎙 голос/экран{RESET}")
+        print(f"18. Тишина для стопа: {s['screen_silence_sec']}с")
+        print(f"19. Макс слушания : {s['screen_max_listen']}с")
+        print(f"20. VAD порог     : {s['screen_vad_threshold']}")
+        print(f"21. Микрофон #    : {s['screen_device']} (-1=авто)")
+        print(f"22. TTS в /screen : {'вкл' if s['screen_tts'] else 'выкл'}")
+        print(f"23. Курсор        : {'вкл' if s['screen_cursor'] else 'выкл'}")
+        print(f"24. Макс ширина   : {s['screen_max_width']}px")
+        print(f"25. JPEG качество : {s['screen_jpeg_quality']}")
+        print(f"26. Голос edge    : {s['screen_voice']}")
+        print(f"27. Движок TTS    : {s['screen_tts_engine']}")
+        print(" 0. Выйти")
+        c=input("\nПункт: ").strip()
+        if c=="0" or not c: save_settings(s); return
+        if c=="1":
+            v=q._pick(cur=s["model_text"]); s["model_text"]=v or s["model_text"]
+        elif c=="2":
+            v=q._pick(cur=s["model_image"]); s["model_image"]=v if v is not None else s["model_image"]
+        elif c=="3":
+            v=q._pick(cur=s["model_video"]); s["model_video"]=v if v is not None else s["model_video"]
+        elif c=="4":
+            try: s["video_duration"]=max(1,int(input("Сек: ").strip()))
             except ValueError: pass
-        elif c == "5":
-            s["thinking"] = not s["thinking"]
-        elif c == "6":
-            v = input("Блоки (auto/on/off): ").strip().lower()
-            if v in ("auto", "on", "off"): s["reasoning_blocks"] = v
-        elif c == "7":
-            s["search"] = not s["search"]
-        elif c == "8":
-            v = input("Интерпретатор (off/ask/auto): ").strip().lower()
-            if v in ("off", "ask", "auto"): s["code_exec"] = v
-        elif c == "9":
-            try: s["exec_timeout"] = max(1, int(input("Секунды: ").strip()))
+        elif c=="5": s["thinking"]=not s["thinking"]
+        elif c=="6": s["search"]=not s["search"]
+        elif c=="7":
+            s["web_dev"]=not s["web_dev"]
+            if s["web_dev"]: print("💡 /new")
+        elif c=="8": s["speak_all"]=not s["speak_all"]
+        elif c=="9":
+            v=input("off/ask/auto: ").strip().lower()
+            if v in ("off","ask","auto"): s["code_exec"]=v
+        elif c=="10":
+            try: s["exec_timeout"]=max(1,int(input("Сек: ").strip()))
             except ValueError: pass
-        elif c == "10":
-            s["auto_save"] = not s["auto_save"]
-        elif c == "11":
-            s["media_dir"] = input("Папка медиа: ").strip() or s["media_dir"]
-        elif c == "12":
-            try: s["media_wait_sec"] = max(5, int(input("Секунды ожидания: ").strip()))
+        elif c=="11": s["auto_save"]=not s["auto_save"]
+        elif c=="12": s["media_dir"]=input("Папка: ").strip() or s["media_dir"]
+        elif c=="13":
+            try: s["media_wait_sec"]=max(5,int(input("Сек: ").strip()))
             except ValueError: pass
-        elif c == "13":
-            s["code_dir"] = input("Папка для кода: ").strip() or s["code_dir"]
-        elif c == "14":
-            s["save_code_ask"] = not s["save_code_ask"]
-        elif c == "15":
-            s["spa_version"] = input("version header: ").strip() or s["spa_version"]
-        elif c == "16":
-            s["bx_v"] = input("bx-v header: ").strip() or s["bx_v"]
-        else:
-            print("⚠️ Нет такого пункта.")
-        save_settings(s)
-        print("💾 Сохранено.")
-
-
+        elif c=="14": s["code_dir"]=input("Папка: ").strip() or s["code_dir"]
+        elif c=="15": s["web_dir"]=input("Папка: ").strip() or s["web_dir"]
+        elif c=="16": s["spa_version"]=input("version: ").strip() or s["spa_version"]
+        elif c=="17": s["bx_v"]=input("bx-v: ").strip() or s["bx_v"]
+        elif c=="18":
+            try: s["screen_silence_sec"]=max(1,int(input("Сек: ").strip()))
+            except ValueError: pass
+        elif c=="19":
+            try: s["screen_max_listen"]=max(5,int(input("Сек: ").strip()))
+            except ValueError: pass
+        elif c=="20":
+            try: s["screen_vad_threshold"]=max(0.001,float(input("0.001-0.1: ").strip()))
+            except ValueError: pass
+        elif c=="21":
+            try:
+                v=int(input("Номер микрофона (-1 авто): ").strip()); s["screen_device"]=v; DEV_CACHE["idx"]=None
+            except ValueError: pass
+        elif c=="22": s["screen_tts"]=not s["screen_tts"]
+        elif c=="23": s["screen_cursor"]=not s["screen_cursor"]
+        elif c=="24":
+            try: s["screen_max_width"]=max(640,int(input("px: ").strip()))
+            except ValueError: pass
+        elif c=="25":
+            try: s["screen_jpeg_quality"]=min(95,max(40,int(input("40-95: ").strip())))
+            except ValueError: pass
+        elif c=="26":
+            v=input("Голос: ").strip()
+            if v: s["screen_voice"]=v
+        elif c=="27":
+            v=input("auto/edge/sapi/pyttsx3: ").strip().lower()
+            if v in ("auto","edge","sapi","pyttsx3"): s["screen_tts_engine"]=v
+        save_settings(s); print("💾")
 def summary(q):
-    s = q.st
-    print("\n📌 Настройки:")
-    print(f"   текст: {s['model_text']} | картинки: {s['model_image'] or '—'} | "
-          f"видео: {s['model_video'] or '—'} ({s['video_duration']}с)")
-    print(f"   рассуждения: {'вкл' if s['thinking'] else 'выкл'} "
-          f"(блоки: {s['reasoning_blocks']}) | нативный поиск Qwen: {'вкл' if s['search'] else 'выкл'}")
-    print(f"   интерпретатор: {s['code_exec']} (таймаут {s['exec_timeout']}с, стриминг + полный вывод + /logs) | "
-          f"сохранение кода: {'спрашивать' if s['save_code_ask'] else 'выкл'} → {s['code_dir']}")
-    print(f"   медиа: автосохранение {'вкл' if s['auto_save'] else 'выкл'} → {s['media_dir']} "
-          f"| ожидание {s['media_wait_sec']}с")
+    s=q.st
+    print(f"\n📌 текст:{s['model_text']} | 🖼:{s['model_image'] or '—'} | 🎬:{s['model_video'] or '—'}")
+    print(f"   🧠:{'вкл' if s['thinking'] else 'выкл'} | 🔍:{'вкл' if s['search'] else 'выкл'} | 🌐:{'вкл' if s['web_dev'] else 'выкл'} | 🔊:{'вкл' if s['speak_all'] else 'выкл'}")
+    print(f"   🎙 тишина {s['screen_silence_sec']}с | микрофон {'авто' if s['screen_device']<0 else s['screen_device']} | TTS:{s['screen_tts_engine']}")
 
-
-# ---------- main ----------
 def main():
-    print("=" * 60)
-    print("🥬 QWEN CMD CHAT (.env + config.json)")
-    print("=" * 60)
-    token, cookie = load_env()
-    st = load_settings()
-    q = QwenChat(token, cookie, st)
-
-    if not token or not cookie:
-        print(f"\n{ENV_FILE} не найден или пуст.")
-    else:
-        print(f"🔎 Проверяю ключи из {ENV_FILE}...")
-
+    print("="*60); print("🥬 QWEN CMD CHAT"); print("="*60)
+    token,cookie=load_env(); st=load_settings(); q=QwenChat(token,cookie,st)
+    if not token or not cookie: print(f"\n{ENV_FILE} пуст.")
+    else: print(f"🔎 {ENV_FILE}...")
     while True:
-        ok, msg = q.validate()
-        if ok:
-            print(f"✅ Ключи рабочие ({msg}).")
-            break
-        print(f"❌ Ключи не работают: {msg}")
-        if input("Заменить ключи? (y/n): ").strip().lower() != "y":
-            print("Выход."); return
-        q.token = input("Новый токен (после Bearer): ").strip()
-        q.cookie = input("Новая cookie (вся строка): ").strip()
-        save_env(q.token, q.cookie)
-        print("🔎 Проверяю новые...")
-
-    print("📥 Загружаю модели с /api/v2/models/ ...")
-    loaded = q.load_models()
+        ok,msg=q.validate()
+        if ok: print(f"✅ {msg}"); break
+        print(f"❌ {msg}")
+        if "капча" in msg.lower() or "waf" in msg.lower():
+            try: webbrowser.open(MAIN_CHAT)
+            except Exception: pass
+        if input("Заменить ключи? (y/n): ").strip().lower()!="y": return
+        q.token=input("Токен: ").strip(); q.cookie=input("Cookie: ").strip(); save_env(q.token,q.cookie)
+    print("📥 модели..."); loaded=q.load_models()
     if loaded:
-        print(f"✅ Загружено моделей: {len(loaded)}")
-        ids = [m["id"] for m in loaded]
-        if q.model_text not in ids:
-            print(f"⚠️ Сохранённая модель текста '{q.model_text}' нет в списке.")
-            v = q._pick(cur=q.model_text)
-            if v: q.st["model_text"] = v; save_settings(q.st)
-    else:
-        print("⚠️ Список не загрузился — использую сохранённую модель.")
-
+        print(f"✅ {len(loaded)}")
+        if q.model_text not in [m["id"] for m in loaded]:
+            v=q._pick(cur=q.model_text)
+            if v: q.st["model_text"]=v; save_settings(q.st)
     summary(q)
-    print("\n💬 Создание чата...")
-    if not q.create_chat():
-        return
-    print("Команды: /settings /chats /open <n> /history /new /model /thinking /search "
-          "/exec <off|ask|auto> /logs /log <№> /clearlogs /video <промт> /image <промт> /key /exit\n")
-
+    print("\n💬 чат...")
+    if not q.create_chat(): return
+    print("Команды: /settings /new /model /thinking /search /web-developer /screen [on|off]")
+    print("         /look [текст] /voice /say <текст> /exec <off|ask|auto> /video <п> /image <п> /key /exit")
+    print('Картинка: "C:\\path\\pic.png" текст | ИИ сама попросит [LOOK] когда нужен экран\n')
     while True:
-        try:
-            text = input("Ты: ").strip()
-        except (EOFError, KeyboardInterrupt):
+        try: text=input("Ты: ").strip()
+        except (EOFError,KeyboardInterrupt): break
+        if not text: continue
+        if text=="/exit":
+            if q.screen.running: q.screen.stop()
             break
-        if not text:
+        if text=="/settings": settings_menu(q); summary(q); continue
+        if text=="/thinking":
+            q.st["thinking"]=not q.st["thinking"]; save_settings(q.st); print(f"🧠 {'вкл' if q.st['thinking'] else 'выкл'}"); continue
+        if text=="/search":
+            q.st["search"]=not q.st["search"]; save_settings(q.st); print(f"🔍 {'вкл' if q.st['search'] else 'выкл'}"); continue
+        if text=="/voice":
+            q.st["speak_all"]=not q.st["speak_all"]; save_settings(q.st); print(f"🔊 озвучка: {'вкл' if q.st['speak_all'] else 'выкл'}"); continue
+        if text.startswith("/say"):
+            t=text[4:].strip() or "Проверка звука. Я говорю!"
+            speak(t,q.st.get("screen_voice"),q.st.get("screen_tts_engine","auto")); continue
+        if text.lower() in ("/web-developer","/webdev","/wd"):
+            q.st["web_dev"]=not q.st["web_dev"]; save_settings(q.st); print(f"🌐 {'ВКЛ' if q.st['web_dev'] else 'ВЫКЛ'}"); q.create_chat(); continue
+        if text.lower().startswith("/screen"):
+            a=text.split(None,1)[1].strip().lower() if " " in text else ""
+            if a in ("off","stop"): q.screen.stop()
+            elif a in ("on","","start"): q.screen.start()
+            else: print(f"🎙 {'активен' if q.screen.running else 'выкл'} (/screen on|off)")
             continue
-        if text == "/exit":
-            break
-        if text == "/settings":
-            settings_menu(q); summary(q)
-            continue
-        if text == "/thinking":
-            q.st["thinking"] = not q.st["thinking"]; save_settings(q.st)
-            print(f"🧠 Рассуждения: {'вкл' if q.st['thinking'] else 'выкл'}")
-            continue
-        if text == "/search":
-            q.st["search"] = not q.st["search"]; save_settings(q.st)
-            print(f"🔍 Нативный поиск Qwen: {'вкл' if q.st['search'] else 'выкл'}")
+        if text.lower().startswith("/look"):
+            rest=text.split(None,1)[1].strip() if " " in text else ""
+            png,err=capture_screen(bool(q.st.get("screen_cursor",True)))
+            if not png: print(f"❌ скриншот: {err}"); continue
+            img=make_image_data_url(png,int(q.st.get("screen_max_width",1280)),int(q.st.get("screen_jpeg_quality",75)))
+            print(f"{GRAY}📸 ({len(img)//1024} КБ){RESET}")
+            q.send(rest or "Посмотри на мой экран и опиши, что там.",image_url=img,look_allowed=False)
             continue
         if text.startswith("/exec"):
-            v = text.split(None, 1)[1].strip().lower() if " " in text else ""
-            if v in ("off", "ask", "auto"):
-                q.st["code_exec"] = v; save_settings(q.st)
-                print(f"🖥 Интерпретатор: {v} (стриминг вывода + полный вывод + /logs)")
-            else:
-                print(f"🖥 Интерпретатор: {q.st['code_exec']} (режимы: /exec off|ask|auto)")
+            v=text.split(None,1)[1].strip().lower() if " " in text else ""
+            if v in ("off","ask","auto"): q.st["code_exec"]=v; save_settings(q.st); print(f"🖥 {v}")
+            else: print(f"🖥 {q.st['code_exec']}")
             continue
-        if text == "/logs":
-            q.show_exec_logs()
-            continue
-        if text.startswith("/log "):
-            q.show_exec_log(text.split(None, 1)[1].strip())
-            continue
-        if text == "/clearlogs":
-            q.exec_log = []
-            print("🧹 История запусков интерпретатора очищена.")
-            continue
-        if text == "/chats":
-            q.show_chats()
-            continue
-        if text.startswith("/open"):
-            sel = text.split(None, 1)[1].strip() if " " in text else ""
-            if not sel:
-                q.show_chats()
-            else:
-                q.open_chat(sel)
-            continue
-        if text == "/history":
-            q.show_history()
-            continue
-        if text == "/new":
-            q.create_chat()
-            continue
-        if text == "/model":
-            v = q._pick(cur=q.model_text)
-            if v: q.st["model_text"] = v; save_settings(q.st); print(f"🔁 Модель текста: {v}")
+        if text=="/new": q.create_chat(); continue
+        if text=="/model":
+            v=q._pick(cur=q.model_text)
+            if v: q.st["model_text"]=v; save_settings(q.st); print(f"🔁 {v}")
             continue
         if text.startswith("/model "):
-            q.st["model_text"] = text[7:].strip(); save_settings(q.st)
-            print(f"🔁 Модель текста: {q.st['model_text']}")
-            continue
-        if text == "/key":
-            q.token = input("Новый токен: ").strip() or q.token
-            q.cookie = input("Новая cookie: ").strip() or q.cookie
-            save_env(q.token, q.cookie)
-            ok, msg = q.validate(); print("✅" if ok else "❌", msg)
-            continue
+            q.st["model_text"]=text[7:].strip(); save_settings(q.st); print(f"🔁 {q.st['model_text']}"); continue
+        if text=="/key":
+            q.token=input("Токен: ").strip() or q.token; q.cookie=input("Cookie: ").strip() or q.cookie
+            save_env(q.token,q.cookie); ok,msg=q.validate(); print("✅" if ok else "❌",msg); continue
         if text.startswith("/video ") or text.startswith("/image "):
-            kind = "t2v" if text.startswith("/video ") else "t2i"
-            prompt = text.split(None, 1)[1].strip()
-            q.send(prompt, chat_type=kind)
-            continue
+            kind="t2v" if text.startswith("/video ") else "t2i"
+            q.send(text.split(None,1)[1].strip(),chat_type=kind); continue
         q.send(text)
+    if q.screen.running: q.screen.stop()
     print("До встречи! 👋")
 
-
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
