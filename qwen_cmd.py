@@ -1,5 +1,5 @@
-# qwen_cmd.py — web-developer включает инструмент «Веб-разработка» (chat_type=web_dev).
-# Подсказка [LOOK] уходит модели ТОЛЬКО при активном /screen. Один рабочий payload, без лестницы.
+# qwen_cmd.py — вход в старые чаты (/chats, /open, /history) + web-developer инструмент web_dev.
+# Подсказка [LOOK] только при /screen. Один рабочий payload, без лестницы.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
@@ -462,7 +462,7 @@ class QwenChat:
     def __init__(self,token,cookie,st):
         self.token,self.cookie=token,cookie; self.st=st
         self.chat_id=None; self.last_id=None; self.models=[]; self.model_caps={}
-        self.screen=ScreenSession(self); self._pending_ts=0
+        self.screen=ScreenSession(self); self._pending_ts=0; self.chat_list=[]
     @property
     def model_text(self): return self.st["model_text"]
     @property
@@ -699,6 +699,9 @@ class QwenChat:
             if isinstance(msgs,dict): msgs=list(msgs.values())
             msgs.sort(key=lambda m:m.get("timestamp") or 0); return msgs
         except Exception: return []
+    def _msg_text(self,m):
+        parts=[p["content"] for p in (m.get("content_list") or []) if p.get("content") and p.get("phase") in (None,"answer")]
+        return "".join(parts) or (m.get("content") if isinstance(m.get("content"),str) else "")
     def refresh_last_id(self):
         m=self._history_msgs()
         if m: self.last_id=m[-1].get("id") or m[-1].get("messageId") or m[-1].get("fid")
@@ -706,8 +709,7 @@ class QwenChat:
         for m in reversed(self._history_msgs()):
             if (m.get("timestamp") or 0)<=ts: break
             if m.get("role")=="assistant":
-                parts=[p["content"] for p in (m.get("content_list") or []) if p.get("content") and p.get("phase") in (None,"answer")]
-                t="".join(parts) or (m.get("content") if isinstance(m.get("content"),str) else "")
+                t=self._msg_text(m)
                 if t: return t
         return None
     def media_from_history_after(self,ts,kind):
@@ -718,6 +720,88 @@ class QwenChat:
             c=media_urls_for(acc,kind)
             if c: return c
         return []
+    # ===== вход в старые чаты =====
+    def list_chats(self):
+        try:
+            r=requests.get(f"{API}/chats/",params={"page":1},headers=self.headers(),timeout=30,verify=VERIFY)
+            if r.status_code!=200: raise self.parse_error(r)
+            data=r.json()
+        except QwenError as e:
+            self.print_error(e); return []
+        except Exception as e:
+            print(f"⚠️ чаты: {e}"); return []
+        cands=[]
+        def find(o):
+            if isinstance(o,list):
+                if o and isinstance(o[0],dict) and ("id" in o[0] or "title" in o[0]): cands.append(o)
+                else:
+                    for x in o: find(x)
+            elif isinstance(o,dict):
+                for v in o.values(): find(v)
+        find(data)
+        best=max(cands,key=lambda l:sum(1 for m in l if isinstance(m,dict) and m.get("id")),default=[])
+        out=[]
+        for m in best:
+            if isinstance(m,dict) and m.get("id"):
+                out.append({"id":m["id"],"title":m.get("title") or "без названия",
+                            "upd":m.get("updated_at") or m.get("timestamp") or 0})
+        out.sort(key=lambda x:x["upd"] or 0,reverse=True)
+        self.chat_list=out
+        return out
+    def show_chats(self):
+        lst=self.list_chats()
+        if not lst: print("⚠️ чатов нет или не удалось загрузить"); return False
+        print(f"\n📂 Твои чаты ({len(lst)}):")
+        for i,c in enumerate(lst,1):
+            upd=""
+            try:
+                if c["upd"]:
+                    ts=c["upd"]/1000 if c["upd"]>1e12 else c["upd"]
+                    upd=time.strftime("%d.%m %H:%M",time.localtime(ts))
+            except Exception: pass
+            star=" ★" if c["id"]==self.chat_id else ""
+            print(f"{i:>3}. {c['title'][:48]}{star}  {upd}  [{c['id'][:8]}…]")
+        print("Войти: /open <номер | id | часть названия>")
+        return True
+    def open_chat(self,sel):
+        lst=self.chat_list or self.list_chats()
+        if not lst: print("⚠️ нет чатов"); return False
+        cid=None
+        if sel.isdigit():
+            i=int(sel)-1
+            if 0<=i<len(lst): cid=lst[i]["id"]
+            else: print("⚠️ нет такого номера"); return False
+        else:
+            exact=[c for c in lst if c["id"]==sel or c["id"].startswith(sel)]
+            if len(exact)==1: cid=exact[0]["id"]
+            else:
+                low=sel.lower(); hits=[c for c in lst if low in (c["title"] or "").lower()]
+                if len(hits)==1: cid=hits[0]["id"]
+                elif hits:
+                    print("Несколько совпадений:")
+                    for h in hits: print(f"   {h['id'][:8]}…  {h['title'][:40]}")
+                    return False
+        if not cid: print("⚠️ чат не найден"); return False
+        self.chat_id=cid; self.last_id=None
+        title=next((c["title"] for c in lst if c["id"]==cid),cid[:8])
+        msgs=self._history_msgs()
+        print(f"\n📜 Вошёл в чат: {title}  ({len(msgs)} сообщений)")
+        for m in msgs[-8:]:
+            role=m.get("role","?"); txt=self._msg_text(m).replace("\n"," ")
+            icon={"user":"🧑","assistant":"🤖"}.get(role,"•")
+            print(f"  {icon} {role}: {txt[:110]}"+("…" if len(txt)>110 else ""))
+        if msgs:
+            self.last_id=msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")
+        print("Продолжай писать — диалог идёт в этом чате. /new — новый чат.\n")
+        return True
+    def show_history(self,n=10):
+        msgs=self._history_msgs()
+        if not msgs: print("⚠️ история пуста"); return
+        print(f"\n📜 История (последние {min(n,len(msgs))}):")
+        for m in msgs[-n:]:
+            role=m.get("role","?"); txt=self._msg_text(m).replace("\n"," ")
+            icon={"user":"🧑","assistant":"🤖"}.get(role,"•")
+            print(f"  {icon} {role}: {txt[:140]}"+("…" if len(txt)>140 else ""))
     def _stream_once(self,body):
         set_busy(True)
         res={"answer":[],"sources":[],"urls":[],"raw":[],"sbuf":[]}
@@ -810,7 +894,6 @@ class QwenChat:
         files=[]; up_ok=0
         if img_sources:
             files,up_urls,up_ok=self.build_image_files(img_sources)
-        # ===== подсказка [LOOK] только при активном /screen =====
         if chat_type=="t2t" and self.screen.running:
             clean=f"{clean}\n\n[{TEXT_HINT}]"
         ts=int(time.time()*1000); pid=self.last_id
@@ -1019,8 +1102,9 @@ def main():
     summary(q)
     print("\n💬 чат...")
     if not q.create_chat(): return
-    print("Команды: /settings /new /model /thinking /search /web-developer /screen [on|off]")
-    print("         /look [текст] /voice /say <текст> /video <п> /image <п> /key /exit")
+    print("Команды: /settings /chats /open <n|id|часть> /history /new /model /thinking /search")
+    print("         /web-developer /screen [on|off] /look [текст] /voice /say <текст>")
+    print("         /video <п> /image <п> /key /exit")
     print('🌐 /web-developer = инструмент «Веб-разработка» | hint [LOOK] только при /screen\n')
     while True:
         try: text=input("Ты: ").strip()
@@ -1030,6 +1114,13 @@ def main():
             if q.screen.running: q.screen.stop()
             break
         if text=="/settings": settings_menu(q); summary(q); continue
+        if text=="/chats": q.show_chats(); continue
+        if text.startswith("/open"):
+            sel=text.split(None,1)[1].strip() if " " in text else ""
+            if not sel: q.show_chats()
+            else: q.open_chat(sel)
+            continue
+        if text=="/history": q.show_history(); continue
         if text=="/thinking":
             q.st["thinking"]=not q.st["thinking"]; save_settings(q.st); print(f"🧠 {'вкл' if q.st['thinking'] else 'выкл'}"); continue
         if text=="/search":
