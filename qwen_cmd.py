@@ -1,5 +1,6 @@
-# qwen_cmd.py — вход в старые чаты (/chats, /open, /history) + web-developer инструмент web_dev.
-# Подсказка [LOOK] только при /screen. Один рабочий payload, без лестницы.
+# qwen_cmd.py — чат СОХРАНЯЕТСЯ между запусками (chat_id/last_id в config.json):
+# после перезагрузки скрипт продолжает тот же чат, /new создаёт новый.
+# web-developer = инструмент web_dev; hint [LOOK] только при /screen; вход в чаты /chats /open /history.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
@@ -471,6 +472,9 @@ class QwenChat:
     def search(self): return bool(self.st["search"])
     @property
     def web_dev(self): return bool(self.st["web_dev"])
+    def persist(self):
+        self.st["chat_id"]=self.chat_id; self.st["last_id"]=self.last_id
+        save_settings(self.st)
     def headers(self,sse=False):
         return {"accept":"text/event-stream" if sse else "application/json, text/plain, */*",
          "accept-language":"ru-RU,ru;q=0.9","authorization":f"Bearer {self.token}","bx-v":self.st["bx_v"],
@@ -684,6 +688,7 @@ class QwenChat:
             cid=(d.get("data") or {}).get("id")
             if not cid: raise QwenError("NO_CHAT_ID",r.text[:200])
             self.chat_id=cid; self.last_id=None
+            self.persist()
             print(f"✅ Чат: {cid} ({self.model_text})"); return True
         except CaptchaError as e:
             if _d>=2: self.print_error(QwenError("CAPTCHA_LOOP","обнови cookie /key")); return False
@@ -691,6 +696,22 @@ class QwenChat:
             return self.create_chat(_d+1)
         except QwenError as e: self.print_error(e); return False
         except requests.exceptions.RequestException as e: self.print_error(QwenError("NETWORK",str(e))); return False
+    def resume_or_create(self):
+        cid=self.st.get("chat_id")
+        if cid:
+            try:
+                r=requests.get(f"{API}/chats/{cid}",headers=self.headers(),timeout=30,verify=VERIFY)
+                if r.status_code==200:
+                    self.chat_id=cid
+                    msgs=self._history_msgs()
+                    self.last_id=(msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")) if msgs else self.st.get("last_id")
+                    self.persist()
+                    print(f"♻️ Продолжаю чат: {cid} ({len(msgs)} сообщений)")
+                    return True
+            except Exception:
+                pass
+            print(f"{YELLOW}⚠ сохранённый чат недоступен — создаю новый{RESET}")
+        return self.create_chat()
     def _history_msgs(self):
         try:
             r=requests.get(f"{API}/chats/{self.chat_id}",headers=self.headers(),timeout=30,verify=VERIFY)
@@ -704,7 +725,9 @@ class QwenChat:
         return "".join(parts) or (m.get("content") if isinstance(m.get("content"),str) else "")
     def refresh_last_id(self):
         m=self._history_msgs()
-        if m: self.last_id=m[-1].get("id") or m[-1].get("messageId") or m[-1].get("fid")
+        if m:
+            self.last_id=m[-1].get("id") or m[-1].get("messageId") or m[-1].get("fid")
+            self.persist()
     def last_answer_after(self,ts):
         for m in reversed(self._history_msgs()):
             if (m.get("timestamp") or 0)<=ts: break
@@ -720,7 +743,6 @@ class QwenChat:
             c=media_urls_for(acc,kind)
             if c: return c
         return []
-    # ===== вход в старые чаты =====
     def list_chats(self):
         try:
             r=requests.get(f"{API}/chats/",params={"page":1},headers=self.headers(),timeout=30,verify=VERIFY)
@@ -792,6 +814,7 @@ class QwenChat:
             print(f"  {icon} {role}: {txt[:110]}"+("…" if len(txt)>110 else ""))
         if msgs:
             self.last_id=msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")
+        self.persist()
         print("Продолжай писать — диалог идёт в этом чате. /new — новый чат.\n")
         return True
     def show_history(self,n=10):
@@ -1078,7 +1101,7 @@ def summary(q):
     s=q.st
     print(f"\n📌 текст:{s['model_text']} | 🖼:{s['model_image'] or '—'} | 🎬:{s['model_video'] or '—'}")
     print(f"   🧠:{'вкл' if s['thinking'] else 'выкл'} | 🔍:{'вкл' if s['search'] else 'выкл'} | 🌐 web_dev:{'вкл' if s['web_dev'] else 'выкл'} | 🔊:{'вкл' if s['speak_all'] else 'выкл'}")
-    print(f"   🎙 тишина {s['screen_silence_sec']}с | TTS:{s['screen_tts_engine']} | hint [LOOK] только при /screen")
+    print(f"   🎙 тишина {s['screen_silence_sec']}с | TTS:{s['screen_tts_engine']} | чат сохраняется между запусками")
 
 def main():
     print("="*60); print("🥬 QWEN CMD CHAT"); print("="*60)
@@ -1101,17 +1124,18 @@ def main():
             if v: q.st["model_text"]=v; save_settings(q.st)
     summary(q)
     print("\n💬 чат...")
-    if not q.create_chat(): return
+    if not q.resume_or_create(): return
     print("Команды: /settings /chats /open <n|id|часть> /history /new /model /thinking /search")
     print("         /web-developer /screen [on|off] /look [текст] /voice /say <текст>")
     print("         /video <п> /image <п> /key /exit")
-    print('🌐 /web-developer = инструмент «Веб-разработка» | hint [LOOK] только при /screen\n')
+    print('♻️ чат продолжается после перезагрузки | /new — новый чат\n')
     while True:
         try: text=input("Ты: ").strip()
         except (EOFError,KeyboardInterrupt): break
         if not text: continue
         if text=="/exit":
             if q.screen.running: q.screen.stop()
+            q.persist()
             break
         if text=="/settings": settings_menu(q); summary(q); continue
         if text=="/chats": q.show_chats(); continue
@@ -1162,6 +1186,7 @@ def main():
             q.send(text.split(None,1)[1].strip(),chat_type=kind); continue
         q.send(text)
     if q.screen.running: q.screen.stop()
+    q.persist()
     print("До встречи! 👋")
 
 if __name__=="__main__":
