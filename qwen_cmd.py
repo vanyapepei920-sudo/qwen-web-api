@@ -1,6 +1,7 @@
-# qwen_cmd.py — чат СОХРАНЯЕТСЯ между запусками (chat_id/last_id в config.json):
-# после перезагрузки скрипт продолжает тот же чат, /new создаёт новый.
-# web-developer = инструмент web_dev; hint [LOOK] только при /screen; вход в чаты /chats /open /history.
+# qwen_cmd.py — капча больше НЕ ложно срабатывает на тексте модели во время генерации
+# (детект только по структуре WAF-ответа, не по словам в контенте).
+# При входе в чат (/open и авто-продолжение) показывается ПОСЛЕДНЕЕ сообщение целиком.
+# Чат сохраняется между запусками. web-developer = инструмент web_dev. hint [LOOK] только при /screen.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
@@ -696,6 +697,12 @@ class QwenChat:
             return self.create_chat(_d+1)
         except QwenError as e: self.print_error(e); return False
         except requests.exceptions.RequestException as e: self.print_error(QwenError("NETWORK",str(e))); return False
+    def print_last_message(self,msgs):
+        if not msgs: return
+        lm=msgs[-1]; role=lm.get("role","?")
+        print(f"\n{CYAN}── последнее сообщение [{role}] ──{RESET}")
+        print(self._msg_text(lm) or "(пусто)")
+        print()
     def resume_or_create(self):
         cid=self.st.get("chat_id")
         if cid:
@@ -707,6 +714,7 @@ class QwenChat:
                     self.last_id=(msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")) if msgs else self.st.get("last_id")
                     self.persist()
                     print(f"♻️ Продолжаю чат: {cid} ({len(msgs)} сообщений)")
+                    self.print_last_message(msgs)
                     return True
             except Exception:
                 pass
@@ -815,6 +823,7 @@ class QwenChat:
         if msgs:
             self.last_id=msgs[-1].get("id") or msgs[-1].get("messageId") or msgs[-1].get("fid")
         self.persist()
+        self.print_last_message(msgs)
         print("Продолжай писать — диалог идёт в этом чате. /new — новый чат.\n")
         return True
     def show_history(self,n=10):
@@ -840,12 +849,12 @@ class QwenChat:
                 res["raw"].append(line)
                 s=line[5:].strip() if line.startswith("data:") else line.strip()
                 if not s or s=="[DONE]": continue
-                if is_captcha_payload(s): raise CaptchaError(captcha_url_from_text(s) or "PUNISH_PAGE")
                 try: evt=json.loads(s)
                 except ValueError: continue
                 se=server_error_of(evt)
                 if se: raise se
-                if isinstance(evt,dict):
+                # капча только по СТРУКТУРЕ WAF-ответа (без choices), НЕ по словам в тексте модели
+                if isinstance(evt,dict) and not evt.get("choices"):
                     cap=extract_captcha(evt)
                     if cap: raise CaptchaError(cap)
                     if evt.get("ret") or evt.get("error"):
@@ -1128,7 +1137,7 @@ def main():
     print("Команды: /settings /chats /open <n|id|часть> /history /new /model /thinking /search")
     print("         /web-developer /screen [on|off] /look [текст] /voice /say <текст>")
     print("         /video <п> /image <п> /key /exit")
-    print('♻️ чат продолжается после перезагрузки | /new — новый чат\n')
+    print('♻️ чат продолжается после перезагрузки | при входе показывается последнее сообщение\n')
     while True:
         try: text=input("Ты: ").strip()
         except (EOFError,KeyboardInterrupt): break
