@@ -1,6 +1,6 @@
-# qwen_cmd.py — БЕЗ лестницы: один проверенный рабочий payload (t2t + thinking + search-флаги).
-# upload-картинки, web-dev через персона-подсказку, /look, /screen+VAD, озвучка, капча вручную.
-# pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui
+# qwen_cmd.py — web-developer включает инструмент «Веб-разработка» (chat_type=web_dev).
+# Подсказка [LOOK] уходит модели ТОЛЬКО при активном /screen. Один рабочий payload, без лестницы.
+# pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -49,10 +49,6 @@ SERVICE_MARKERS=("credit","кредит","подписк","subscription","insuff
  "unavailable","недоступн","запрет","платн","pay","balance","баланс")
 CAPTCHA_MARKERS=("punish","x5secdata","__tmd__","captcha","robot","не робот","убедиться, что вы",
  "слайдер","滑块","пазл","alibaba group","rgv587","fail_sys_user_validate")
-WEBDEV_HINT=("Ты — senior веб-разработчик (HTML5/CSS3/JS/React/Tailwind). Отвечай ПОЛНЫМ рабочим кодом "
- "в markdown-блоках. Для сайтов — единый index.html со встроенными <style> и <script>, адаптивно и современно.")
-VOICE_HINT=("Ты голосовой помощник: слышишь речь пользователя и (если приложен) видишь скриншот его экрана. "
- "Отвечай кратко по-русски, 1-3 предложения. Если скриншота нет и он нужен — начни ответ с [LOOK].")
 TEXT_HINT="Если тебе нужно увидеть экран пользователя, а скриншот не приложен — начни ответ с [LOOK]. Не выдумывай содержимое экрана."
 LANG_EXT={"python":".py","py":".py","javascript":".js","js":".js","node":".js","typescript":".ts","html":".html",
  "htm":".html","css":".css","json":".json","bash":".sh","sh":".sh","batch":".bat","powershell":".ps1","cpp":".cpp",
@@ -559,6 +555,7 @@ class QwenChat:
         if c.get("video"):f+=" 🎬"
         if c.get("search"):f+=" 🔍"
         if c.get("audio"):f+=" 🎤"
+        if "web_dev" in c.get("chat_types",[]): f+=" 🌐"
         return f
     def show_models(self,cur=None):
         if not self.models: self.load_models()
@@ -767,7 +764,7 @@ class QwenChat:
     def screen_ask(self,user_text,image_url=None):
         if not self.chat_id: return ""
         ts=int(time.time()*1000); pid=self.last_id
-        text=f"{VOICE_HINT}\n\nПользователь: {user_text}"
+        text=f"Ты голосовой помощник: слышишь речь и (если приложен) видишь скриншот экрана. Отвечай кратко по-русски, 1-3 предложения. Если скриншота нет и он нужен — начни ответ с [LOOK].\n\nПользователь: {user_text}"
         files=[]
         if image_url:
             raw,mime=decode_data_url(image_url)
@@ -798,6 +795,8 @@ class QwenChat:
             if not model: self.print_error(QwenError("NO_MEDIA",f"нет модели {chat_type}")); return None
         caps=self.model_caps.get(model,{})
         think_on=self.thinking and chat_type=="t2t" and bool(caps.get("thinking"))
+        web_tool=self.web_dev and chat_type=="t2t"
+        eff="web_dev" if web_tool else chat_type
         img_sources=[]
         for p in atts:
             try:
@@ -811,23 +810,23 @@ class QwenChat:
         files=[]; up_ok=0
         if img_sources:
             files,up_urls,up_ok=self.build_image_files(img_sources)
-        # web-dev = персона-подсказка в тексте (без ломающих флагов)
-        if self.web_dev and chat_type=="t2t":
-            clean=f"[WEB DEV] {WEBDEV_HINT}\n\n{clean}"
-        elif chat_type=="t2t":
+        # ===== подсказка [LOOK] только при активном /screen =====
+        if chat_type=="t2t" and self.screen.running:
             clean=f"{clean}\n\n[{TEXT_HINT}]"
         ts=int(time.time()*1000); pid=self.last_id
-        # ===== ОДИН РАБОЧИЙ PAYLOAD (без лестницы) =====
         feat={"output_schema":"phase","thinking_enabled":bool(think_on)}
+        if web_tool:
+            feat["web_dev"]=True; feat["artifacts"]=True
         if searching:
             feat["search_enabled"]=True; feat["enable_search"]=True
         msg={"fid":str(uuid.uuid4()),"parentId":pid,"childrenIds":[str(uuid.uuid4())],"role":"user",
          "content":clean,"user_action":"chat" if chat_type=="t2t" else "image","files":files,
-         "timestamp":ts,"models":[model],"chat_type":chat_type,"feature_config":feat,
-         "extra":{"meta":{"subChatType":chat_type}},"sub_chat_type":chat_type,"parent_id":pid}
+         "timestamp":ts,"models":[model],"chat_type":eff,"feature_config":feat,
+         "extra":{"meta":{"subChatType":eff}},"sub_chat_type":eff,"parent_id":pid}
         if searching:
             msg["web_search"]=True; msg["enable_search"]=True
-        body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,"chat_mode":"normal",
+        body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,
+         "chat_mode":"web_dev" if web_tool else "normal",
          "model":model,"parent_id":pid,"messages":[msg],"timestamp":ts}
         if searching:
             body["enable_search"]=True; body["web_search"]=True
@@ -836,7 +835,7 @@ class QwenChat:
             for k,v in media_params.items():
                 if v is not None: msg[k]=v; meta[k]=v; feat[k]=v
         if chat_type!="t2t": self._pending_ts=ts
-        label={"t2t":("Qwen [🌐]: " if self.web_dev else ("Qwen [🔍]: " if searching else "Qwen: ")),
+        label={"t2t":("Qwen [🌐 web-dev]: " if web_tool else ("Qwen [🔍]: " if searching else "Qwen: ")),
          "t2i":"🎨 ","t2v":"🎬 "}[chat_type]
         print(label,end="",flush=True)
         final=""; sources=[]; urls=[]; raw=[]
@@ -899,7 +898,7 @@ class QwenChat:
             print(f"{GRAY}💡 ИИ хочет увидеть экран — напиши /look чтобы прислать скриншот.{RESET}")
         blocks=extract_code_blocks(final)
         if blocks and self.st.get("save_code_ask",True):
-            if self.web_dev:
+            if web_tool:
                 sv=offer_save_code(blocks,self.st.get("web_dir","./web"),web_dev=True)
                 if sv: open_in_browser(sv)
             else:
@@ -919,7 +918,7 @@ def settings_menu(q):
         print(f" 4. Длит. видео   : {s['video_duration']}с")
         print(f" 5. Рассуждения   : {'вкл' if s['thinking'] else 'выкл'}")
         print(f" 6. Веб-поиск     : {'вкл' if s['search'] else 'выкл'}")
-        print(f" 7. 🌐 Web Dev    : {'вкл' if s['web_dev'] else 'выкл'}")
+        print(f" 7. 🌐 Web-разработка (инструмент web_dev): {'вкл' if s['web_dev'] else 'выкл'}")
         print(f" 8. 🔊 Озвучка всех: {'вкл' if s['speak_all'] else 'выкл'}")
         print(f" 9. Автосохранение: {'вкл' if s['auto_save'] else 'выкл'}")
         print(f"10. Папка медиа   : {s['media_dir']}")
@@ -995,8 +994,8 @@ def settings_menu(q):
 def summary(q):
     s=q.st
     print(f"\n📌 текст:{s['model_text']} | 🖼:{s['model_image'] or '—'} | 🎬:{s['model_video'] or '—'}")
-    print(f"   🧠:{'вкл' if s['thinking'] else 'выкл'} | 🔍:{'вкл' if s['search'] else 'выкл'} | 🌐:{'вкл' if s['web_dev'] else 'выкл'} | 🔊:{'вкл' if s['speak_all'] else 'выкл'}")
-    print(f"   🎙 тишина {s['screen_silence_sec']}с | TTS:{s['screen_tts_engine']} | один рабочий payload, без лестницы")
+    print(f"   🧠:{'вкл' if s['thinking'] else 'выкл'} | 🔍:{'вкл' if s['search'] else 'выкл'} | 🌐 web_dev:{'вкл' if s['web_dev'] else 'выкл'} | 🔊:{'вкл' if s['speak_all'] else 'выкл'}")
+    print(f"   🎙 тишина {s['screen_silence_sec']}с | TTS:{s['screen_tts_engine']} | hint [LOOK] только при /screen")
 
 def main():
     print("="*60); print("🥬 QWEN CMD CHAT"); print("="*60)
@@ -1022,7 +1021,7 @@ def main():
     if not q.create_chat(): return
     print("Команды: /settings /new /model /thinking /search /web-developer /screen [on|off]")
     print("         /look [текст] /voice /say <текст> /video <п> /image <п> /key /exit")
-    print('Картинка: "C:\\path\\pic.png" текст | один рабочий запрос, без лестницы\n')
+    print('🌐 /web-developer = инструмент «Веб-разработка» | hint [LOOK] только при /screen\n')
     while True:
         try: text=input("Ты: ").strip()
         except (EOFError,KeyboardInterrupt): break
@@ -1041,7 +1040,8 @@ def main():
             t=text[4:].strip() or "Проверка звука. Я говорю!"
             speak(t,q.st.get("screen_voice"),q.st.get("screen_tts_engine","auto")); continue
         if text.lower() in ("/web-developer","/webdev","/wd"):
-            q.st["web_dev"]=not q.st["web_dev"]; save_settings(q.st); print(f"🌐 {'ВКЛ' if q.st['web_dev'] else 'ВЫКЛ'}"); continue
+            q.st["web_dev"]=not q.st["web_dev"]; save_settings(q.st)
+            print(f"🌐 Инструмент «Веб-разработка»: {'ВКЛ (chat_type=web_dev)' if q.st['web_dev'] else 'ВЫКЛ'}"); continue
         if text.lower().startswith("/screen"):
             a=text.split(None,1)[1].strip().lower() if " " in text else ""
             if a in ("off","stop"): q.screen.stop()
