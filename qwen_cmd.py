@@ -1,5 +1,5 @@
-# qwen_cmd.py — финал: лестница упрощения + память отвергнутых вариантов (быстро),
-# встроенный интерпретатор live, upload-картинки, поиск, VAD, озвучка, капча вручную.
+# qwen_cmd.py — БЕЗ лестницы: один проверенный рабочий payload (t2t + thinking + search-флаги).
+# upload-картинки, web-dev через персона-подсказку, /look, /screen+VAD, озвучка, капча вручную.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui
 import asyncio, base64, io, json, os, re, shutil, subprocess, sys, threading, time, uuid, warnings, webbrowser
 import requests, urllib3
@@ -38,8 +38,6 @@ BASE="https://chat.qwen.ai"; API=BASE+"/api/v2"; MAIN_CHAT=BASE+"/"
 ENV_FILE=".env"; CFG_FILE="config.json"
 THINK_PHASES=("think","thinking","thinking_summary","reasoning")
 SEARCH_PHASES=("search","web_search","research","retrieval")
-INTERP_PHASES=("code","code_interpreter","interpreter","tool","mcp","exec","execution","sandbox")
-INTERP_EXTRA=("output","result","stdout","code_output","execution_result","stderr")
 URL_RE=re.compile(r'https?://[^\s<>"\'\\)]+')
 CODE_RE=re.compile(r'```([\w+#.-]*)\r?\n(.*?)```',re.S)
 ATTACH_RE=re.compile(r'["\']([^"\']+\.(?:png|jpg|jpeg|webp|gif|bmp))["\']',re.I)
@@ -51,7 +49,8 @@ SERVICE_MARKERS=("credit","кредит","подписк","subscription","insuff
  "unavailable","недоступн","запрет","платн","pay","balance","баланс")
 CAPTCHA_MARKERS=("punish","x5secdata","__tmd__","captcha","robot","не робот","убедиться, что вы",
  "слайдер","滑块","пазл","alibaba group","rgv587","fail_sys_user_validate")
-WEBDEV_HINT="Ты — senior веб-разработчик. Отвечай полным рабочим кодом в markdown-блоках. Для сайтов — единый index.html."
+WEBDEV_HINT=("Ты — senior веб-разработчик (HTML5/CSS3/JS/React/Tailwind). Отвечай ПОЛНЫМ рабочим кодом "
+ "в markdown-блоках. Для сайтов — единый index.html со встроенными <style> и <script>, адаптивно и современно.")
 VOICE_HINT=("Ты голосовой помощник: слышишь речь пользователя и (если приложен) видишь скриншот его экрана. "
  "Отвечай кратко по-русски, 1-3 предложения. Если скриншота нет и он нужен — начни ответ с [LOOK].")
 TEXT_HINT="Если тебе нужно увидеть экран пользователя, а скриншот не приложен — начни ответ с [LOOK]. Не выдумывай содержимое экрана."
@@ -60,7 +59,7 @@ LANG_EXT={"python":".py","py":".py","javascript":".js","js":".js","node":".js","
  "c":".c","java":".java","go":".go","rust":".rs","php":".php","rb":".rb","sql":".sql","md":".md","txt":".txt","xml":".xml","svg":".svg","yaml":".yml"}
 MIME_BY_EXT={"png":"image/png","jpg":"image/jpeg","jpeg":"image/jpeg","webp":"image/webp","gif":"image/gif","bmp":"image/bmp"}
 DEFAULTS={"model_text":"qwen3.7-plus","model_image":"","model_video":"","video_duration":5,"thinking":False,
- "search":False,"web_dev":False,"builtin_exec":True,"auto_save":False,"media_dir":"./media",
+ "search":False,"web_dev":False,"auto_save":False,"media_dir":"./media",
  "media_wait_sec":300,"code_dir":"./code","web_dir":"./web","save_code_ask":True,"spa_version":"0.3.26","bx_v":"2.5.37",
  "speak_all":True,"screen_silence_sec":3,"screen_max_listen":60,"screen_vad_threshold":0.008,"screen_device":-1,
  "screen_tts":True,"screen_cursor":True,"screen_max_width":1280,"screen_jpeg_quality":75,
@@ -152,25 +151,6 @@ def phase_of(evt):
             p=src.get("phase")
             if p: return str(p).lower()
     return (evt.get("phase") or "").lower()
-def interp_extra_of(evt):
-    found=[]
-    for ch in evt.get("choices") or []:
-        d=ch.get("delta") or {}; m=ch.get("message") or {}
-        for src in (d,m):
-            ex=src.get("extra") or {}
-            for k in INTERP_EXTRA:
-                v=ex.get(k)
-                if isinstance(v,str) and v.strip(): found.append(("out",v))
-                elif isinstance(v,(dict,list)):
-                    try: found.append(("out",json.dumps(v,ensure_ascii=False)[:600]))
-                    except Exception: pass
-            tc=src.get("tool_calls")
-            if tc:
-                try: found.append(("call",json.dumps(tc,ensure_ascii=False)[:400]))
-                except Exception: pass
-            tn=src.get("tool_name") or ex.get("tool") or ex.get("mcp")
-            if isinstance(tn,str) and tn.strip(): found.append(("call",tn))
-    return found
 def walk_urls(o,acc):
     if isinstance(o,str): acc.extend(URL_RE.findall(o))
     elif isinstance(o,dict):
@@ -487,7 +467,6 @@ class QwenChat:
         self.token,self.cookie=token,cookie; self.st=st
         self.chat_id=None; self.last_id=None; self.models=[]; self.model_caps={}
         self.screen=ScreenSession(self); self._pending_ts=0
-        self._failed=set()   # память отвергнутых сервером вариантов (model,eff,mcp,search,think)
     @property
     def model_text(self): return self.st["model_text"]
     @property
@@ -496,8 +475,6 @@ class QwenChat:
     def search(self): return bool(self.st["search"])
     @property
     def web_dev(self): return bool(self.st["web_dev"])
-    @property
-    def builtin_exec(self): return bool(self.st.get("builtin_exec",True))
     def headers(self,sse=False):
         return {"accept":"text/event-stream" if sse else "application/json, text/plain, */*",
          "accept-language":"ru-RU,ru;q=0.9","authorization":f"Bearer {self.token}","bx-v":self.st["bx_v"],
@@ -582,7 +559,6 @@ class QwenChat:
         if c.get("video"):f+=" 🎬"
         if c.get("search"):f+=" 🔍"
         if c.get("audio"):f+=" 🎤"
-        if "code-interpreter" in c.get("mcp",[]): f+=" 🖥"
         return f
     def show_models(self,cur=None):
         if not self.models: self.load_models()
@@ -682,12 +658,10 @@ class QwenChat:
         print("!"*60+"\n")
     def handle_captcha(self,url,require=False):
         print(f"\n{'='*60}\n🧩 КАПЧА (WAF Alibaba) — РЕШИ ВРУЧНУЮ\n{'='*60}")
-        print(f"{YELLOW}ВАЖНО: punish-ссылка часто НЕ проходит («Проверка не удалась»).{RESET}")
-        print(f"{YELLOW}Решай капчу на ГЛАВНОЙ странице чата, а не по punish-ссылке:{RESET}")
+        print(f"{YELLOW}ВАЖНО: punish-ссылка часто НЕ проходит. Решай капчу на ГЛАВНОЙ странице чата:{RESET}")
         print(f"{CYAN}➡ {MAIN_CHAT}{RESET}")
         if url and url!="PUNISH_PAGE":
-            print(f"{GRAY}(запасная punish-ссылка, если главная не предлагает капчу:){RESET}")
-            print(f"{GRAY}➡ {url}{RESET}")
+            print(f"{GRAY}(запасная punish-ссылка:){RESET}\n{GRAY}➡ {url}{RESET}")
         print("Реши ползунок/пазл на главной. Затем возьми СВЕЖУЮ cookie:")
         print("F12 → Network → любой запрос к chat.qwen.ai → Request Headers → cookie:")
         if require:
@@ -703,7 +677,7 @@ class QwenChat:
         mods=list(dict.fromkeys([m for m in (self.model_text,self.st.get("model_image"),self.st.get("model_video")) if m]))
         try:
             r=requests.post(f"{API}/chats/new",json={"title":"cmd","models":mods or [self.model_text],
-             "chat_mode":"web_dev" if self.web_dev else "normal","chat_type":"t2t","timestamp":int(time.time()*1000)},
+             "chat_mode":"normal","chat_type":"t2t","timestamp":int(time.time()*1000)},
              headers=self.headers(),timeout=30,verify=VERIFY)
             if r.status_code!=200:
                 if is_captcha_payload(r.text): raise CaptchaError(captcha_url_from_text(r.text) or "PUNISH_PAGE")
@@ -713,7 +687,7 @@ class QwenChat:
             cid=(d.get("data") or {}).get("id")
             if not cid: raise QwenError("NO_CHAT_ID",r.text[:200])
             self.chat_id=cid; self.last_id=None
-            print(f"✅ Чат: {cid}{' [🌐]' if self.web_dev else ''} ({self.model_text})"); return True
+            print(f"✅ Чат: {cid} ({self.model_text})"); return True
         except CaptchaError as e:
             if _d>=2: self.print_error(QwenError("CAPTCHA_LOOP","обнови cookie /key")); return False
             if self.handle_captcha(e.url,require=(_d>=1))=="fail": return False
@@ -750,14 +724,13 @@ class QwenChat:
     def _stream_once(self,body):
         set_busy(True)
         res={"answer":[],"sources":[],"urls":[],"raw":[],"sbuf":[]}
-        show_exec=bool(self.builtin_exec)
         try:
             r=requests.post(f"{API}/chat/completions?chat_id={self.chat_id}",json=body,
                 headers=self.headers(sse=True),stream=True,timeout=(10,600),verify=VERIFY)
             if r.status_code!=200:
                 if is_captcha_payload(r.text): raise CaptchaError(captcha_url_from_text(r.text) or "PUNISH_PAGE")
                 raise self.parse_error(r)
-            mode=None; shown=False; interp_shown=False
+            mode=None; shown=False
             for line in r.iter_lines(decode_unicode=True):
                 if not line: continue
                 res["raw"].append(line)
@@ -774,19 +747,6 @@ class QwenChat:
                     if evt.get("ret") or evt.get("error"):
                         raise self.parse_error(type("R",(),{"status_code":200,"text":s,"headers":{},"json":lambda e=evt:e})())
                 collect_sources(evt,res["sources"]); ph=phase_of(evt)
-                if show_exec:
-                    is_interp=any(k in ph for k in INTERP_PHASES)
-                    extras=interp_extra_of(evt)
-                    if is_interp or extras:
-                        if not interp_shown:
-                            print(f"\n{CYAN}🖥 [встроенный интерпретатор]{RESET}",flush=True); interp_shown=True
-                        if is_interp:
-                            t=collect_text(evt)
-                            if t: print(f"{CYAN}{t}{RESET}",end="",flush=True)
-                        for kind,val in extras:
-                            tag="вывод" if kind=="out" else "вызов"
-                            print(f"\n{CYAN}🖥 {tag}: {val[:600]}{RESET}",flush=True)
-                        continue
                 if any(k in ph for k in SEARCH_PHASES):
                     if not shown: print(f"\n{GRAY}🔍 ищу в интернете...{RESET}",flush=True); shown=True
                     t=collect_text(evt)
@@ -836,10 +796,8 @@ class QwenChat:
         else:
             model,media_params=self.prepare_media(chat_type)
             if not model: self.print_error(QwenError("NO_MEDIA",f"нет модели {chat_type}")); return None
-        base_eff="web_dev" if (self.web_dev and chat_type=="t2t") else chat_type
         caps=self.model_caps.get(model,{})
-        think_ok=bool(caps.get("thinking"))
-        use_exec=self.builtin_exec and chat_type=="t2t" and "code-interpreter" in caps.get("mcp",[])
+        think_on=self.thinking and chat_type=="t2t" and bool(caps.get("thinking"))
         img_sources=[]
         for p in atts:
             try:
@@ -850,91 +808,55 @@ class QwenChat:
         if image_url:
             raw,mime=decode_data_url(image_url)
             if raw: img_sources.append((raw,mime,"screen.jpg"))
-        files_pre=[]; up_urls=[]; up_ok=0
+        files=[]; up_ok=0
         if img_sources:
-            files_pre,up_urls,up_ok=self.build_image_files(img_sources)
+            files,up_urls,up_ok=self.build_image_files(img_sources)
+        # web-dev = персона-подсказка в тексте (без ломающих флагов)
         if self.web_dev and chat_type=="t2t":
             clean=f"[WEB DEV] {WEBDEV_HINT}\n\n{clean}"
         elif chat_type=="t2t":
             clean=f"{clean}\n\n[{TEXT_HINT}]"
-        ts=int(time.time()*1000)
+        ts=int(time.time()*1000); pid=self.last_id
+        # ===== ОДИН РАБОЧИЙ PAYLOAD (без лестницы) =====
+        feat={"output_schema":"phase","thinking_enabled":bool(think_on)}
+        if searching:
+            feat["search_enabled"]=True; feat["enable_search"]=True
+        msg={"fid":str(uuid.uuid4()),"parentId":pid,"childrenIds":[str(uuid.uuid4())],"role":"user",
+         "content":clean,"user_action":"chat" if chat_type=="t2t" else "image","files":files,
+         "timestamp":ts,"models":[model],"chat_type":chat_type,"feature_config":feat,
+         "extra":{"meta":{"subChatType":chat_type}},"sub_chat_type":chat_type,"parent_id":pid}
+        if searching:
+            msg["web_search"]=True; msg["enable_search"]=True
+        body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,"chat_mode":"normal",
+         "model":model,"parent_id":pid,"messages":[msg],"timestamp":ts}
+        if searching:
+            body["enable_search"]=True; body["web_search"]=True
+        if media_params:
+            meta=msg["extra"]["meta"]
+            for k,v in media_params.items():
+                if v is not None: msg[k]=v; meta[k]=v; feat[k]=v
+        if chat_type!="t2t": self._pending_ts=ts
+        label={"t2t":("Qwen [🌐]: " if self.web_dev else ("Qwen [🔍]: " if searching else "Qwen: ")),
+         "t2i":"🎨 ","t2v":"🎬 "}[chat_type]
+        print(label,end="",flush=True)
         final=""; sources=[]; urls=[]; raw=[]
-        formats=["files","contentlist"] if img_sources else ["plain"]
-        variants=[]
-        if searching: variants.append(("search",use_exec,True,self.thinking and think_ok))
-        variants.append((base_eff,use_exec,searching,self.thinking and think_ok))
-        variants.append((base_eff,False,searching,self.thinking and think_ok))
-        variants.append((base_eff,False,False,self.thinking and think_ok))
-        variants.append((base_eff,False,False,False))
-        seen=set(); uniq=[]
-        for v in variants:
-            if v not in seen: seen.add(v); uniq.append(v)
-        # пропускаем варианты, которые сервер уже отвергал в этой сессии
-        avail=[v for v in uniq if (model,)+v not in self._failed]
-        if avail: uniq=avail
-        for vi,(eff,use_mcp,use_search,use_think) in enumerate(uniq):
-            mcp=[]
-            if use_search and "fire-crawl" in caps.get("mcp",[]): mcp.append("fire-crawl")
-            if use_mcp: mcp.append("code-interpreter")
-            variant_failed=False
-            for fmt in formats:
-                pid=self.last_id
-                feat={"output_schema":"phase","thinking_enabled":bool(use_think) and chat_type=="t2t"}
-                if self.web_dev and chat_type=="t2t": feat["web_dev"]=True; feat["artifacts"]=True
-                if use_search: feat["search_enabled"]=True; feat["enable_search"]=True
-                if use_mcp: feat["code_interpreter"]=True; feat["mcp"]=True
-                if fmt=="contentlist" and img_sources:
-                    u=up_urls[0] if up_urls else f"data:{img_sources[0][1]};base64,{base64.b64encode(img_sources[0][0]).decode()}"
-                    content=[{"type":"text","text":clean},{"type":"image_url","image_url":{"url":u}}]
-                    files=list(files_pre)
-                else:
-                    content=clean; files=list(files_pre)
-                msg={"fid":str(uuid.uuid4()),"parentId":pid,"childrenIds":[str(uuid.uuid4())],"role":"user",
-                 "content":content,"user_action":"chat" if chat_type=="t2t" else "image","files":files,
-                 "timestamp":ts,"models":[model],"chat_type":eff,"feature_config":feat,
-                 "extra":{"meta":{"subChatType":eff}},"sub_chat_type":eff,"parent_id":pid}
-                if use_search: msg["web_search"]=True; msg["enable_search"]=True
-                if mcp: msg["mcp_tools"]=mcp
-                body={"stream":True,"incremental_output":True,"chat_id":self.chat_id,
-                 "chat_mode":"web_dev" if (self.web_dev and chat_type=="t2t") else "normal",
-                 "model":model,"parent_id":pid,"messages":[msg],"timestamp":ts}
-                if use_search: body["enable_search"]=True; body["web_search"]=True
-                if mcp: body["mcp_tools"]=mcp
-                if media_params:
-                    meta=msg["extra"]["meta"]
-                    for k,v in media_params.items():
-                        if v is not None: msg[k]=v; meta[k]=v; feat[k]=v
-                if chat_type!="t2t": self._pending_ts=ts
-                label={"t2t":("Qwen [🌐]: " if (self.web_dev) else ("Qwen [🔍]: " if use_search else "Qwen: ")),
-                 "t2i":"🎨 ","t2v":"🎬 "}[chat_type]
-                print(label,end="",flush=True)
-                try:
-                    res=self._stream_once(body)
-                    print("\n")
-                    sources+=res["sources"]; raw=res["raw"]
-                    final="".join(res["answer"]) or "".join(res["sbuf"])
-                    if chat_type!="t2t":
-                        for ln in res["raw"]:
-                            urls+=media_urls_for(URL_RE.findall(ln),chat_type)
-                    if final or urls: break
-                    if fmt=="files" and img_sources:
-                        print(f"{GRAY}↻ files не прошёл — пробую content-список{RESET}")
-                except CaptchaError as e:
-                    print()
-                    if _d>=2: self.print_error(QwenError("CAPTCHA_LOOP","обнови cookie /key")); return None
-                    if self.handle_captcha(e.url,require=(_d>=1))=="fail": return None
-                    return self.send(text,chat_type,_d+1,image_url,look_allowed)
-                except QwenError as e:
-                    print()
-                    self._failed.add((model,eff,use_mcp,use_search,use_think))
-                    print(f"{YELLOW}↻ сервер отверг вариант ({e.error_id}: {e.error_text[:60]}) — упрощаю и запоминаю{RESET}")
-                    variant_failed=True; break
-                except requests.exceptions.RequestException as e:
-                    self.print_error(QwenError("NETWORK",str(e))); return None
-            if final or urls: break
-            if variant_failed: continue
-            if vi<len(uniq)-1:
-                print(f"{GRAY}↻ вариант пуст — пробую проще{RESET}")
+        try:
+            res=self._stream_once(body)
+            print("\n")
+            sources=res["sources"]; raw=res["raw"]
+            final="".join(res["answer"]) or "".join(res["sbuf"])
+            if chat_type!="t2t":
+                for ln in res["raw"]:
+                    urls+=media_urls_for(URL_RE.findall(ln),chat_type)
+        except CaptchaError as e:
+            print()
+            if _d>=2: self.print_error(QwenError("CAPTCHA_LOOP","обнови cookie /key")); return None
+            if self.handle_captcha(e.url,require=(_d>=1))=="fail": return None
+            return self.send(text,chat_type,_d+1,image_url,look_allowed)
+        except QwenError as e:
+            self.print_error(e); return None
+        except requests.exceptions.RequestException as e:
+            self.print_error(QwenError("NETWORK",str(e))); return None
         self.refresh_last_id()
         if chat_type!="t2t":
             if not urls:
@@ -999,25 +921,24 @@ def settings_menu(q):
         print(f" 6. Веб-поиск     : {'вкл' if s['search'] else 'выкл'}")
         print(f" 7. 🌐 Web Dev    : {'вкл' if s['web_dev'] else 'выкл'}")
         print(f" 8. 🔊 Озвучка всех: {'вкл' if s['speak_all'] else 'выкл'}")
-        print(f" 9. 🖥 Встроенный интерпретатор: {'вкл' if s['builtin_exec'] else 'выкл'}")
-        print(f"10. Автосохранение: {'вкл' if s['auto_save'] else 'выкл'}")
-        print(f"11. Папка медиа   : {s['media_dir']}")
-        print(f"12. Ожидание медиа: {s['media_wait_sec']}с")
-        print(f"13. Папка кода    : {s['code_dir']}")
-        print(f"14. Папка web     : {s['web_dir']}")
-        print(f"15. SPA version   : {s['spa_version']}")
-        print(f"16. bx-v          : {s['bx_v']}")
+        print(f" 9. Автосохранение: {'вкл' if s['auto_save'] else 'выкл'}")
+        print(f"10. Папка медиа   : {s['media_dir']}")
+        print(f"11. Ожидание медиа: {s['media_wait_sec']}с")
+        print(f"12. Папка кода    : {s['code_dir']}")
+        print(f"13. Папка web     : {s['web_dir']}")
+        print(f"14. SPA version   : {s['spa_version']}")
+        print(f"15. bx-v          : {s['bx_v']}")
         print(f"{'—'*40}\n{CYAN}🎙 голос/экран{RESET}")
-        print(f"17. Тишина для стопа: {s['screen_silence_sec']}с")
-        print(f"18. Макс слушания : {s['screen_max_listen']}с")
-        print(f"19. VAD порог     : {s['screen_vad_threshold']}")
-        print(f"20. Микрофон #    : {s['screen_device']} (-1=авто)")
-        print(f"21. TTS в /screen : {'вкл' if s['screen_tts'] else 'выкл'}")
-        print(f"22. Курсор        : {'вкл' if s['screen_cursor'] else 'выкл'}")
-        print(f"23. Макс ширина   : {s['screen_max_width']}px")
-        print(f"24. JPEG качество : {s['screen_jpeg_quality']}")
-        print(f"25. Голос edge    : {s['screen_voice']}")
-        print(f"26. Движок TTS    : {s['screen_tts_engine']}")
+        print(f"16. Тишина для стопа: {s['screen_silence_sec']}с")
+        print(f"17. Макс слушания : {s['screen_max_listen']}с")
+        print(f"18. VAD порог     : {s['screen_vad_threshold']}")
+        print(f"19. Микрофон #    : {s['screen_device']} (-1=авто)")
+        print(f"20. TTS в /screen : {'вкл' if s['screen_tts'] else 'выкл'}")
+        print(f"21. Курсор        : {'вкл' if s['screen_cursor'] else 'выкл'}")
+        print(f"22. Макс ширина   : {s['screen_max_width']}px")
+        print(f"23. JPEG качество : {s['screen_jpeg_quality']}")
+        print(f"24. Голос edge    : {s['screen_voice']}")
+        print(f"25. Движок TTS    : {s['screen_tts_engine']}")
         print(" 0. Выйти")
         c=input("\nПункт: ").strip()
         if c=="0" or not c: save_settings(s); return
@@ -1032,45 +953,42 @@ def settings_menu(q):
             except ValueError: pass
         elif c=="5": s["thinking"]=not s["thinking"]
         elif c=="6": s["search"]=not s["search"]
-        elif c=="7":
-            s["web_dev"]=not s["web_dev"]
-            if s["web_dev"]: print("💡 /new")
+        elif c=="7": s["web_dev"]=not s["web_dev"]
         elif c=="8": s["speak_all"]=not s["speak_all"]
-        elif c=="9": s["builtin_exec"]=not s["builtin_exec"]
-        elif c=="10": s["auto_save"]=not s["auto_save"]
-        elif c=="11": s["media_dir"]=input("Папка: ").strip() or s["media_dir"]
-        elif c=="12":
+        elif c=="9": s["auto_save"]=not s["auto_save"]
+        elif c=="10": s["media_dir"]=input("Папка: ").strip() or s["media_dir"]
+        elif c=="11":
             try: s["media_wait_sec"]=max(5,int(input("Сек: ").strip()))
             except ValueError: pass
-        elif c=="13": s["code_dir"]=input("Папка: ").strip() or s["code_dir"]
-        elif c=="14": s["web_dir"]=input("Папка: ").strip() or s["web_dir"]
-        elif c=="15": s["spa_version"]=input("version: ").strip() or s["spa_version"]
-        elif c=="16": s["bx_v"]=input("bx-v: ").strip() or s["bx_v"]
-        elif c=="17":
+        elif c=="12": s["code_dir"]=input("Папка: ").strip() or s["code_dir"]
+        elif c=="13": s["web_dir"]=input("Папка: ").strip() or s["web_dir"]
+        elif c=="14": s["spa_version"]=input("version: ").strip() or s["spa_version"]
+        elif c=="15": s["bx_v"]=input("bx-v: ").strip() or s["bx_v"]
+        elif c=="16":
             try: s["screen_silence_sec"]=max(1,int(input("Сек: ").strip()))
             except ValueError: pass
-        elif c=="18":
+        elif c=="17":
             try: s["screen_max_listen"]=max(5,int(input("Сек: ").strip()))
             except ValueError: pass
-        elif c=="19":
+        elif c=="18":
             try: s["screen_vad_threshold"]=max(0.001,float(input("0.001-0.1: ").strip()))
             except ValueError: pass
-        elif c=="20":
+        elif c=="19":
             try:
                 v=int(input("Номер микрофона (-1 авто): ").strip()); s["screen_device"]=v; DEV_CACHE["idx"]=None
             except ValueError: pass
-        elif c=="21": s["screen_tts"]=not s["screen_tts"]
-        elif c=="22": s["screen_cursor"]=not s["screen_cursor"]
-        elif c=="23":
+        elif c=="20": s["screen_tts"]=not s["screen_tts"]
+        elif c=="21": s["screen_cursor"]=not s["screen_cursor"]
+        elif c=="22":
             try: s["screen_max_width"]=max(640,int(input("px: ").strip()))
             except ValueError: pass
-        elif c=="24":
+        elif c=="23":
             try: s["screen_jpeg_quality"]=min(95,max(40,int(input("40-95: ").strip())))
             except ValueError: pass
-        elif c=="25":
+        elif c=="24":
             v=input("Голос: ").strip()
             if v: s["screen_voice"]=v
-        elif c=="26":
+        elif c=="25":
             v=input("auto/edge/sapi/pyttsx3: ").strip().lower()
             if v in ("auto","edge","sapi","pyttsx3"): s["screen_tts_engine"]=v
         save_settings(s); print("💾")
@@ -1078,7 +996,7 @@ def summary(q):
     s=q.st
     print(f"\n📌 текст:{s['model_text']} | 🖼:{s['model_image'] or '—'} | 🎬:{s['model_video'] or '—'}")
     print(f"   🧠:{'вкл' if s['thinking'] else 'выкл'} | 🔍:{'вкл' if s['search'] else 'выкл'} | 🌐:{'вкл' if s['web_dev'] else 'выкл'} | 🔊:{'вкл' if s['speak_all'] else 'выкл'}")
-    print(f"   🖥 встроенный интерпретатор: {'вкл' if s['builtin_exec'] else 'выкл'} | 🎙 тишина {s['screen_silence_sec']}с | TTS:{s['screen_tts_engine']}")
+    print(f"   🎙 тишина {s['screen_silence_sec']}с | TTS:{s['screen_tts_engine']} | один рабочий payload, без лестницы")
 
 def main():
     print("="*60); print("🥬 QWEN CMD CHAT"); print("="*60)
@@ -1103,8 +1021,8 @@ def main():
     print("\n💬 чат...")
     if not q.create_chat(): return
     print("Команды: /settings /new /model /thinking /search /web-developer /screen [on|off]")
-    print("         /look [текст] /voice /say <текст> /exec /video <п> /image <п> /key /exit")
-    print('Картинка: "C:\\path\\pic.png" текст | 🖥 = встроенный интерпретатор | ошибка сервера → авто-упрощение\n')
+    print("         /look [текст] /voice /say <текст> /video <п> /image <п> /key /exit")
+    print('Картинка: "C:\\path\\pic.png" текст | один рабочий запрос, без лестницы\n')
     while True:
         try: text=input("Ты: ").strip()
         except (EOFError,KeyboardInterrupt): break
@@ -1119,14 +1037,11 @@ def main():
             q.st["search"]=not q.st["search"]; save_settings(q.st); print(f"🔍 {'вкл' if q.st['search'] else 'выкл'}"); continue
         if text=="/voice":
             q.st["speak_all"]=not q.st["speak_all"]; save_settings(q.st); print(f"🔊 озвучка: {'вкл' if q.st['speak_all'] else 'выкл'}"); continue
-        if text=="/exec":
-            q.st["builtin_exec"]=not q.st.get("builtin_exec",True); save_settings(q.st)
-            print(f"🖥 Встроенный интерпретатор: {'вкл' if q.st['builtin_exec'] else 'выкл'}"); continue
         if text.startswith("/say"):
             t=text[4:].strip() or "Проверка звука. Я говорю!"
             speak(t,q.st.get("screen_voice"),q.st.get("screen_tts_engine","auto")); continue
         if text.lower() in ("/web-developer","/webdev","/wd"):
-            q.st["web_dev"]=not q.st["web_dev"]; save_settings(q.st); print(f"🌐 {'ВКЛ' if q.st['web_dev'] else 'ВЫКЛ'}"); q.create_chat(); continue
+            q.st["web_dev"]=not q.st["web_dev"]; save_settings(q.st); print(f"🌐 {'ВКЛ' if q.st['web_dev'] else 'ВЫКЛ'}"); continue
         if text.lower().startswith("/screen"):
             a=text.split(None,1)[1].strip().lower() if " " in text else ""
             if a in ("off","stop"): q.screen.stop()
