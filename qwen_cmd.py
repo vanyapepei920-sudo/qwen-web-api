@@ -1,10 +1,11 @@
-# qwen_cmd.py — только Qwen. Voice по умолчанию ВЫКЛ. Режимы нативно (без вставок в текст).
-# Ctrl+C мгновенно останавливает генерацию (читатель в потоке + прерываемое ожидание).
-# Реальные коды ошибок. Видео: ссылка есть — не ждём. Чат сохраняется между запусками.
+# qwen_cmd.py — Qwen. Выбор языка (RU/EN) при запуске. Voice по умолчанию ВЫКЛ. Режимы нативно.
+# Ctrl+C мгновенно останавливает. Реальные коды ошибок. Видео: ссылка есть — не ждём. Чат сохраняется.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio,base64,io,json,os,re,shutil,subprocess,sys,threading,time,uuid,warnings,webbrowser,traceback
 import requests,urllib3
 warnings.filterwarnings("ignore",category=DeprecationWarning);warnings.filterwarnings("ignore",category=RuntimeWarning)
+LANG="ru"
+def L(ru,en):return ru if LANG=="ru" else en
 MAIN_BUSY=False;BL=threading.Lock()
 def set_busy(v):
     global MAIN_BUSY
@@ -46,7 +47,7 @@ LEXT={"python":".py","py":".py","javascript":".js","js":".js","node":".js","type
  "css":".css","json":".json","bash":".sh","sh":".sh","batch":".bat","powershell":".ps1","cpp":".cpp","c":".c","java":".java",
  "go":".go","rust":".rs","php":".php","rb":".rb","sql":".sql","md":".md","txt":".txt","xml":".xml","svg":".svg","yaml":".yml"}
 MIME={"png":"image/png","jpg":"image/jpeg","jpeg":"image/jpeg","webp":"image/webp","gif":"image/gif","bmp":"image/bmp"}
-DEF={"model_text":"qwen3.7-plus","model_image":"","model_video":"","video_duration":5,
+DEF={"lang":"ru","model_text":"qwen3.7-plus","model_image":"","model_video":"","video_duration":5,
  "thinking":False,"search":False,"web_dev":False,"auto_save":False,"media_dir":"./media","media_wait_sec":300,
  "code_dir":"./code","web_dir":"./web","save_code_ask":True,"spa_version":"0.3.26","bx_v":"2.5.37","speak_all":False,
  "screen_silence_sec":3,"screen_max_listen":60,"screen_vad_threshold":0.008,"screen_device":-1,"screen_tts":True,
@@ -178,8 +179,8 @@ def save_media(u,k,auto=False,f="./media"):
     u=list(dict.fromkeys(u))
     if not u:return
     if not auto:
-        if input(f"Сохранить {k}? (y/N): ").strip().lower()!="y":return
-        f=input(f"Директория ({f}): ").strip() or f
+        if input(L(f"Сохранить {k}? (y/N): ",f"Save {k}? (y/N): ")).strip().lower()!="y":return
+        f=input(L(f"Директория ({f}): ",f"Directory ({f}): ")).strip() or f
     os.makedirs(f,exist_ok=True)
     for i,x in enumerate(u,1):
         try:
@@ -191,18 +192,18 @@ def save_media(u,k,auto=False,f="./media"):
 def cblocks(t):return [((m.group(1) or "txt").strip().lower(),m.group(2).rstrip("\n")) for m in CODERE.finditer(t or "") if m.group(2).strip()]
 def save_code(b,dd="./code",web=False):
     if not b:return None
-    print(f"\n📝 Код: {len(b)} — "+", ".join(l for l,_ in b))
+    print(f"\n📝 "+L("Код: ","Code: ")+f"{len(b)} — "+", ".join(l for l,_ in b))
     if web:
-        if input("Сохранить как веб-проект? (Y/n): ").strip().lower()=="n":return None
-        f=input(f"Папка [{dd}]: ").strip() or dd
+        if input(L("Сохранить как веб-проект? (Y/n): ","Save as web project? (Y/n): ")).strip().lower()=="n":return None
+        f=input(L(f"Папка [{dd}]: ",f"Folder [{dd}]: ")).strip() or dd
     else:
-        if input("Сохранить в файлы? (y/N): ").strip().lower()!="y":return None
-        f=input(f"Директория [{dd}]: ").strip() or dd
+        if input(L("Сохранить в файлы? (y/N): ","Save to files? (y/N): ")).strip().lower()!="y":return None
+        f=input(L(f"Директория [{dd}]: ",f"Directory [{dd}]: ")).strip() or dd
     os.makedirs(f,exist_ok=True);st=int(time.time());sv=[]
     for i,(l,c) in enumerate(b,1):
         e=LEXT.get(l,".txt")
         dn="index.html" if web and l in ("html","htm","") else ("style.css" if web and l=="css" else ("script.js" if web and l in ("js","javascript") else f"code_{st}_{i}{e}"))
-        n=input(f"Имя #{i} ({l}) [{dn}]: ").strip() or dn
+        n=input(L(f"Имя #{i} ({l}) [{dn}]: ",f"Name #{i} ({l}) [{dn}]: ")).strip() or dn
         if not os.path.splitext(n)[1]:n+=e
         p=os.path.join(f,n)
         try:open(p,"w",encoding="utf-8").write(c+"\n");print(f"✅ {p}");sv.append(p)
@@ -211,7 +212,7 @@ def save_code(b,dd="./code",web=False):
 def open_browser(ps):
     h=[p for p in (ps or []) if p.lower().endswith(".html")]
     if not h:return
-    if input(f"Открыть {os.path.basename(h[0])}? (y/N): ").strip().lower()!="y":return
+    if input(L(f"Открыть {os.path.basename(h[0])}? (y/N): ",f"Open {os.path.basename(h[0])}? (y/N): ")).strip().lower()!="y":return
     webbrowser.open("file:///"+os.path.abspath(h[0]).replace("\\","/"));print("🌐")
 PIL=False
 try:
@@ -242,7 +243,7 @@ try:
     import edge_tts;EDGE=True
 except ImportError:pass
 def capture(cur=True):
-    if not MSS:return None,"mss нет"
+    if not MSS:return None,L("mss нет","mss missing")
     try:
         with mss.MSS() as s:
             mon=s.monitors[1];img=s.grab(mon);png=mss.tools.to_png(img.rgb,img.size)
@@ -276,7 +277,7 @@ def parse_att(t):
     for p in ATTRE.findall(t):
         p=p.strip()
         if os.path.exists(p):a.append(p);rem=rem.replace(f'"{p}"','').replace(f"'{p}",'')
-        else:print(f"⚠️ не найден: {p}")
+        else:print(L(f"⚠️ не найден: {p}",f"⚠️ not found: {p}"))
     return a,rem.strip()
 DEV={"idx":None}
 def in_devs():
@@ -338,7 +339,7 @@ def listen(sil=3,mx=60,thr=0.008,dev=-1):
     try:
         r=sr.Recognizer()
         with sr.AudioFile(io.BytesIO(w)) as s:a=r.record(s)
-        return r.recognize_google(a,language="ru-RU")
+        return r.recognize_google(a,language=("ru-RU" if LANG=="ru" else "en-US"))
     except Exception:return None
 def play_mp3(p):
     ps=('Add-Type -AssemblyName PresentationCore;$p=New-Object System.Windows.Media.MediaPlayer;'
@@ -352,7 +353,7 @@ def sapi(t):
     try:subprocess.run(["powershell","-NoProfile","-Command",ps],timeout=180,capture_output=True);return True
     except Exception:return False
 def speak(t,voice="ru-RU-DmitryNeural",eng="auto"):
-    t=re.sub(r"```.*?```"," код. ",(t or "").strip(),flags=re.S)[:700]
+    t=re.sub(r"```.*?```",L(" код. "," code. "),(t or "").strip(),flags=re.S)[:700]
     if not t:return
     order={"edge":["edge"],"sapi":["sapi"],"pyttsx3":["pyttsx3"]}.get(eng,["edge","sapi","pyttsx3"])
     for e in order:
@@ -372,7 +373,7 @@ def speak(t,voice="ru-RU-DmitryNeural",eng="auto"):
                 if ch:en.setProperty("voice",ch)
                 en.say(t);en.runAndWait();en.stop();return
             except Exception:pass
-    print(f"{YELLOW}⚠ звука нет: pip install edge-tts{RESET}")
+    print(YELLOW+L("⚠ звука нет: pip install edge-tts","⚠ no audio: pip install edge-tts")+RESET)
 def pp(kind,txt,state):
     if kind=="think":
         if state.get("m")!="think":print(f"\n{GRAY}💭{RESET}",flush=True);state["m"]="think"
@@ -383,7 +384,7 @@ def pp(kind,txt,state):
 class Screen:
     def __init__(s,q):s.q=q;s.running=False;s.th=None;s.turns=0
     def start(s):
-        if s.running:print("⚠ уже активен");return
+        if s.running:print(L("⚠ уже активен","⚠ already active"));return
         miss=[]
         if not SD:miss.append("sounddevice numpy")
         if not SR:miss.append("SpeechRecognition")
@@ -391,11 +392,11 @@ class Screen:
         if not PIL:miss.append("pillow")
         if miss:print(f"❌ pip install {' '.join(miss)}");return
         s.running=True;s.turns=0;s.th=threading.Thread(target=s._loop,daemon=True);s.th.start()
-        print(f"{CYAN}🎙 /screen: слушаю до {s.q.st['screen_silence_sec']}с тишины.{RESET} /screen off — стоп.")
+        print(CYAN+L(f"🎙 /screen: слушаю до {s.q.st['screen_silence_sec']}с тишины.",f"🎙 /screen: listening until {s.q.st['screen_silence_sec']}s silence.")+RESET+" "+L("/screen off — стоп.","/screen off — stop."))
     def stop(s):
         s.running=False
         if s.th:s.th.join(timeout=8)
-        print(f"{CYAN}🎙 стоп ({s.turns}){RESET}")
+        print(CYAN+L(f"🎙 стоп ({s.turns})",f"🎙 stopped ({s.turns})")+RESET)
     def _loop(s):
         q=s.q;st=q.st
         while s.running:
@@ -418,9 +419,9 @@ class Screen:
                 if ans:
                     print(f"{CYAN}🤖 {ans}{RESET}")
                     if st["screen_tts"]:speak(ans,st["screen_voice"],st["screen_tts_engine"])
-                else:print(f"{YELLOW}⚠ пусто{RESET}")
+                else:print(YELLOW+L("⚠ пусто","⚠ empty")+RESET)
             except Exception as e:
-                if not is_busy():print(f"{YELLOW}⚠ screen: {str(e)[:80]}{RESET}")
+                if not is_busy():print(YELLOW+f"⚠ screen: {str(e)[:80]}"+RESET)
                 time.sleep(1)
 class Chat:
     def __init__(s,env,st):
@@ -445,20 +446,20 @@ class Chat:
          "sec-fetch-dest":"empty","sec-fetch-mode":"cors","sec-fetch-site":"same-origin","source":"web",
          "user-agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36","x-request-id":str(uuid.uuid4())}
     def perr(s,e):
-        print(f"\n{'!'*60}\n❌ ОШИБКА\n   Код: {e.eid}\n   Сообщение: {e.et}")
+        print(f"\n{'!'*60}\n"+L("❌ ОШИБКА","❌ ERROR")+"\n"+L("   Код: ","   Code: ")+str(e.eid)+"\n"+L("   Сообщение: ","   Message: ")+str(e.et))
         if e.status:print(f"   HTTP: {e.status}")
         print("!"*60+"\n")
     def qcap(s,url,req=False):
-        print(f"\n{'='*60}\n🧩 КАПЧА Qwen — РЕШИ ВРУЧНУЮ\n{'='*60}")
-        print(f"{YELLOW}Решай на ГЛАВНОЙ странице чата:{RESET}\n{CYAN}➡ {QB}/{RESET}")
+        print(f"\n{'='*60}\n"+L("🧩 КАПЧА Qwen — РЕШИ ВРУЧНУЮ","🧩 Qwen CAPTCHA — SOLVE MANUALLY")+"\n"+'='*60)
+        print(YELLOW+L("Решай на ГЛАВНОЙ странице чата:","Solve on the MAIN chat page:")+RESET+"\n"+CYAN+f"➡ {QB}/"+RESET)
         if url and url!="PUNISH_PAGE":print(f"{GRAY}➡ {url}{RESET}")
-        print("F12 → Network → запрос к chat.qwen.ai → cookie:")
+        print(L("F12 → Network → запрос к chat.qwen.ai → cookie:","F12 → Network → request to chat.qwen.ai → cookie:"))
         if req:
             for _ in range(2):
-                n=input("➡ Свежая cookie: ").strip()
+                n=input(L("➡ Свежая cookie: ","➡ Fresh cookie: ")).strip()
                 if n:s.env["qc"]=n;save_env(s.env);print("✅");return "ok"
             return "fail"
-        a=input("Решил? Enter=повтор, или вставь cookie: ").strip()
+        a=input(L("Решил? Enter=повтор, или вставь cookie: ","Solved? Enter=retry, or paste cookie: ")).strip()
         if a:s.env["qc"]=a;save_env(s.env);print("✅")
         return "ok"
     def dig_id(s,o):
@@ -506,14 +507,14 @@ class Chat:
             u=s.q_upload(raw,mime,name)
             if u:files.append({"type":"image","url":u,"name":name,"size":len(raw)});ok+=1;print(f"{GREEN}⬆ {name}{RESET}")
             else:
-                files.append(imgfile(f"data:{mime};base64,{base64.b64encode(raw).decode()}",name));print(f"{YELLOW}⚠ {name} base64{RESET}")
+                files.append(imgfile(f"data:{mime};base64,{base64.b64encode(raw).decode()}",name));print(YELLOW+f"⚠ {name} base64"+RESET)
         return files,ok
     def q_models(s):
         try:
             r=requests.get(f"{QA}/models/",headers=s.qh(),timeout=30,verify=VERIFY)
             if r.status_code!=200:return []
             data=r.json()
-        except Exception as e:print(f"⚠️ модели: {e}");return []
+        except Exception as e:print(L(f"⚠️ модели: {e}",f"⚠️ models: {e}"));return []
         raw=[]
         def fl(o):
             nonlocal raw
@@ -541,15 +542,14 @@ class Chat:
             if c:raise CapErr(c)
             cid=(d.get("data") or {}).get("id")
             if not cid:raise QErr("NO_CHAT",r.text[:200])
-            s.qid=cid;s.qlast=None;s.persist();print(f"✅ Qwen чат: {cid}");return True
+            s.qid=cid;s.qlast=None;s.persist();print(L(f"✅ Qwen чат: {cid}",f"✅ Qwen chat: {cid}"));return True
         except CapErr as e:
-            if _d>=2:s.perr(QErr("CAP_LOOP","обнови cookie /key"));return False
+            if _d>=2:s.perr(QErr("CAP_LOOP",L("обнови cookie /key","update cookie /key")));return False
             if s.qcap(e.url,req=(_d>=1))=="fail":return False
             return s.q_new(_d+1)
         except QErr as e:s.perr(e);return False
         except requests.exceptions.RequestException as e:s.perr(QErr("NET",str(e)));return False
     def qparse(s,r):
-        """Достаёт РЕАЛЬНЫЙ код и сообщение из тела ответа (не просто HTTP-статус)."""
         body=getattr(r,"text","") or "";st=getattr(r,"status_code",None)
         try:d=r.json()
         except Exception:d=None
@@ -571,7 +571,7 @@ class Chat:
             return QErr(str(st or "ERR"),str(d)[:300],st)
         c=cap_url(body)
         if c:return QErr("CAPTCHA",c,st)
-        return QErr(str(st or "ERR"),body[:300] or "(пусто)",st)
+        return QErr(str(st or "ERR"),body[:300] or L("(пусто)","(empty)"),st)
     def q_hist(s):
         try:
             r=requests.get(f"{QA}/chats/{s.qid}",headers=s.qh(),timeout=30,verify=VERIFY)
@@ -614,7 +614,7 @@ class Chat:
                                 res["err"]=s.qparse(type("R",(),{"status_code":200,"text":t,"headers":{},"json":lambda x=e:x})());break
                         csrc(e,res["src"]);ph=phase(e)
                         if any(k in ph for k in SEARCH):
-                            if not shown:print(f"\n{GRAY}🔍 ищу...{RESET}",flush=True);shown=True
+                            if not shown:print(f"\n{GRAY}"+L("🔍 ищу...","🔍 searching...")+RESET,flush=True);shown=True
                             tx=ctext(e)
                             if tx:res["sb"].append(tx);print(f"{GRAY}{tx}{RESET}",end="",flush=True)
                             continue
@@ -686,13 +686,13 @@ class Chat:
             res=s.q_stream(body)
             if not quiet:print("\n")
             stop=bool(res["stop"])
-            if stop and not quiet:print(f"{YELLOW}⏹ остановлено (Ctrl+C){RESET}")
+            if stop and not quiet:print(YELLOW+L("⏹ остановлено (Ctrl+C)","⏹ stopped (Ctrl+C)")+RESET)
             src=res["src"];raw=res["raw"];final="".join(res["a"]) or "".join(res["sb"])
             if ctype!="t2t":
                 for ln in raw:urls+=murls(URLRE.findall(ln),ctype)
         except CapErr as e:
             if not quiet:print()
-            if _d>=2:s.perr(QErr("CAP_LOOP","обнови cookie /key"));return None
+            if _d>=2:s.perr(QErr("CAP_LOOP",L("обнови cookie /key","update cookie /key")));return None
             if s.qcap(e.url,req=(_d>=1))=="fail":return None
             return s.send(text,ctype,_d+1,image_url,look_ok,quiet)
         except QErr as e:
@@ -708,7 +708,7 @@ class Chat:
                 h=s.q_media_last(ctype)
                 if h:urls=h
             if not urls and not stop:
-                tot=int(s.st["media_wait_sec"]);print(f"⏳ жду (до {tot}с)...",end="",flush=True)
+                tot=int(s.st["media_wait_sec"]);print(L(f"⏳ жду (до {tot}с)...",f"⏳ waiting (up to {tot}s)..."),end="",flush=True)
                 try:
                     for _ in range(max(1,tot//5)):
                         time.sleep(5)
@@ -718,20 +718,20 @@ class Chat:
                 except KeyboardInterrupt:stop=True;print(f"\n{YELLOW}⏹{RESET}")
                 print()
             if urls:
-                urls=list(dict.fromkeys(urls));print("✅ ссылки:")
+                urls=list(dict.fromkeys(urls));print(L("✅ ссылки:","✅ links:"))
                 for u in urls:print("  ",u)
                 save_media(urls,"video" if ctype=="t2v" else "image",s.st["auto_save"],s.st["media_dir"])
             elif not stop:
-                if is_svc(" ".join(raw)):print("❌ сервисное сообщение")
-                else:s.perr(QErr("NO_URL","нет результата"))
+                if is_svc(" ".join(raw)):print(L("❌ сервисное сообщение","❌ service message"))
+                else:s.perr(QErr("NO_URL",L("нет результата","no result")))
             return urls
         if not final:
             fb=s.q_last_after(ts)
             if fb:
-                if not quiet:print("💬 (из истории):");print(fb,"\n")
+                if not quiet:print(L("💬 (из истории):","💬 (from history):"));print(fb,"\n")
                 final=fb
             else:
-                if not quiet and not stop:print("⚠️ пусто.");print("\n".join(raw[:6]) or "")
+                if not quiet and not stop:print(L("⚠️ пусто.","⚠️ empty."));print("\n".join(raw[:6]) or "")
                 return None
         if not quiet:
             if src:
@@ -740,9 +740,9 @@ class Chat:
                     k=x.get("url") or x.get("title") or json.dumps(x,sort_keys=True)
                     if k not in seen:seen.add(k);uq.append(x)
                 if uq:
-                    print("📚 источники:")
+                    print(L("📚 источники:","📚 sources:"))
                     for x in uq[:8]:print("  -",(x.get("title") or x.get("url") or "")[:80])
-            if look_ok and needs_look(final) and not stop:print(f"{GRAY}💡 /look чтобы прислать скриншот{RESET}")
+            if look_ok and needs_look(final) and not stop:print(GRAY+L("💡 /look чтобы прислать скриншот","💡 /look to send a screenshot")+RESET)
             b=cblocks(final)
             if b and s.st["save_code_ask"] and not stop:
                 if web:
@@ -775,15 +775,15 @@ class Chat:
             s.st[key]=cur;save_cfg(s.st)
         par={}
         if k=="t2v":
-            mi=input(f"Модель видео [{cur}]: ").strip()
+            mi=input(L(f"Модель видео [{cur}]: ",f"Video model [{cur}]: ")).strip()
             if mi and mi!=cur:cur=mi;s.st[key]=cur;save_cfg(s.st)
-            dd=s.st["video_duration"];di=input(f"Длительность [{dd}]: ").strip()
+            dd=s.st["video_duration"];di=input(L(f"Длительность [{dd}]: ",f"Duration [{dd}]: ")).strip()
             du=int(di) if di.isdigit() else int(dd);s.st["video_duration"]=du;save_cfg(s.st)
-            par={"duration":du,"ratio":input("Соотношение [16:9]: ").strip() or "16:9"}
+            par={"duration":du,"ratio":input(L("Соотношение [16:9]: ","Aspect [16:9]: ")).strip() or "16:9"}
         else:
-            mi=input(f"Модель картинок [{cur}]: ").strip()
+            mi=input(L(f"Модель картинок [{cur}]: ",f"Image model [{cur}]: ")).strip()
             if mi and mi!=cur:cur=mi;s.st[key]=cur;save_cfg(s.st)
-            par={"ratio":input("Соотношение [1:1]: ").strip() or "1:1"}
+            par={"ratio":input(L("Соотношение [1:1]: ","Aspect [1:1]: ")).strip() or "1:1"}
         return cur,par
     def pick_model(s,cur=None,media=None):
         if not s.qmodels:s.q_models()
@@ -791,11 +791,11 @@ class Chat:
         if media:
             mk=("image","t2i","wan","flux") if media=="t2i" else ("video","t2v","wan","happy")
             pool=[m for m in pool if any(x in m.lower() for x in mk)] or pool
-        print("\n📋 Модели:")
+        print("\n📋 "+L("Модели:","Models:"))
         for i,m in enumerate(pool,1):print(f"{i:>3}. {m}"+("  ←" if m==cur else ""))
-        print("  0. оставить")
+        print("  0. "+L("оставить","keep"))
         while True:
-            a=input("Выбор: ").strip()
+            a=input(L("Выбор: ","Choice: ")).strip()
             if not a:continue
             if a=="0":return cur
             if a.isdigit():
@@ -807,7 +807,7 @@ class Chat:
             if hit:
                 for h in hit:print("  ",h)
                 continue
-            if input(f"'{a}' нет. Поставить? (y/n): ").strip().lower()=="y":return a
+            if input(L(f"'{a}' нет. Поставить? (y/n): ",f"'{a}' not found. Set anyway? (y/n): ")).strip().lower()=="y":return a
     def list_chats(s):
         try:
             r=requests.get(f"{QA}/chats/",params={"page":1},headers=s.qh(),timeout=30,verify=VERIFY)
@@ -825,12 +825,12 @@ class Chat:
                 for v in o.values():find(v)
         find(data)
         best=max(cands,key=lambda l:sum(1 for m in l if isinstance(m,dict) and m.get("id")),default=[])
-        out=[{"id":m["id"],"title":m.get("title") or "без названия","upd":m.get("updated_at") or m.get("timestamp") or 0} for m in best if isinstance(m,dict) and m.get("id")]
+        out=[{"id":m["id"],"title":m.get("title") or L("без названия","untitled"),"upd":m.get("updated_at") or m.get("timestamp") or 0} for m in best if isinstance(m,dict) and m.get("id")]
         out.sort(key=lambda x:x["upd"] or 0,reverse=True);s.qlist=out;return out
     def show_chats(s):
         lst=s.list_chats()
-        if not lst:print("⚠️ чатов нет");return False
-        print(f"\n📂 Чаты ({len(lst)}):")
+        if not lst:print(L("⚠️ чатов нет","⚠️ no chats"));return False
+        print(f"\n📂 "+L("Чаты","Chats")+f" ({len(lst)}):")
         for i,c in enumerate(lst,1):
             upd=""
             try:
@@ -838,11 +838,11 @@ class Chat:
                     t=c["upd"]/1000 if c["upd"]>1e12 else c["upd"];upd=time.strftime("%d.%m %H:%M",time.localtime(t))
             except Exception:pass
             print(f"{i:>3}. {c['title'][:48]}{' 📍' if c['id']==s.qid else ''}  {upd}  [{c['id'][:8]}…]")
-        print("/open <номер|id|часть>")
+        print(L("/open <номер|id|часть>","/open <number|id|part>"))
         return True
     def open_chat(s,sel):
         lst=s.qlist or s.list_chats()
-        if not lst:print("⚠️ нет чатов");return False
+        if not lst:print(L("⚠️ нет чатов","⚠️ no chats"));return False
         cid=None
         if sel.isdigit():
             i=int(sel)-1
@@ -856,28 +856,28 @@ class Chat:
                 elif hit:
                     for h in hit:print("  ",h["id"][:8],h["title"][:40])
                     return False
-        if not cid:print("⚠️ не найден");return False
+        if not cid:print(L("⚠️ не найден","⚠️ not found"));return False
         s.qid=cid;s.qlast=None
         msgs=s.q_hist()
         title=next((c["title"] for c in lst if c["id"]==cid),cid[:8])
-        print(f"\n📜 Вошёл: {title} ({len(msgs)} сообщ.)")
+        print(f"\n📜 "+L("Вошёл:","Opened:")+f" {title} ({len(msgs)} "+L("сообщ.","msgs")+")")
         for m in msgs[-8:]:
             role=m.get("role","?");tx=s.mtext(m).replace("\n"," ")
             print(f"  {'🧑' if role=='user' else '🤖'} {role}: {tx[:110]}")
         if msgs:
             last=msgs[-1];s.qlast=last.get("id") or last.get("messageId") or last.get("fid")
         s.persist();s.show_last(msgs)
-        print("Пиши — диалог в этом чате. /new — новый.\n")
+        print(L("Пиши — диалог в этом чате. /new — новый.","Type — dialog continues here. /new — new chat.")+"\n")
         return True
     def show_last(s,msgs):
         if not msgs:return
         m=msgs[-1];role=m.get("role","?")
         tx=s.mtext(m)
-        print(f"\n{CYAN}── последнее [{role}] ──{RESET}\n{tx or '(пусто)'}\n")
+        print(f"\n{CYAN}── "+L("последнее","last")+f" [{role}] ──{RESET}\n{tx or L('(пусто)','(empty)')}\n")
     def show_history(s,n=10):
         msgs=s.q_hist()
-        if not msgs:print("⚠️ пусто");return
-        print(f"\n📜 последние {min(n,len(msgs))}:")
+        if not msgs:print(L("⚠️ пусто","⚠️ empty"));return
+        print(f"\n📜 "+L("последние","last")+f" {min(n,len(msgs))}:")
         for m in msgs[-n:]:
             role=m.get("role","?");tx=s.mtext(m).replace("\n"," ")[:140]
             print(f"  {'🧑' if role=='user' else '🤖'} {role}: {tx}")
@@ -889,56 +889,58 @@ class Chat:
                 if r.status_code==200:
                     s.qid=cid;m=s.q_hist()
                     s.qlast=(m[-1].get("id") or m[-1].get("messageId") or m[-1].get("fid")) if m else s.st.get("q_last")
-                    s.persist();print(f"♻️ Qwen чат: {cid} ({len(m)} сообщ.)");s.show_last(m);return True
+                    s.persist();print(L(f"♻️ Qwen чат: {cid} ({len(m)} сообщ.)",f"♻️ Qwen chat: {cid} ({len(m)} msgs)"));s.show_last(m);return True
                 else:
-                    e=s.qparse(r);print(f"{YELLOW}⚠ сохранённый чат недоступен: HTTP {r.status_code} [{e.eid}] {e.et} — создаю новый{RESET}")
+                    e=s.qparse(r);print(YELLOW+L(f"⚠ сохранённый чат недоступен: HTTP {r.status_code} [{e.eid}] {e.et} — создаю новый",f"⚠ saved chat unavailable: HTTP {r.status_code} [{e.eid}] {e.et} — creating new")+RESET)
             except Exception:pass
         return s.q_new()
     def validate(s):
-        if not s.env["qt"] or not s.env["qc"]:return False,"нет Qwen ключей (/key)"
+        if not s.env["qt"] or not s.env["qc"]:return False,L("нет Qwen ключей (/key)","no Qwen keys (/key)")
         try:
             r=requests.get(QB+"/api/v1/auths/",headers=s.qh(),timeout=15,verify=VERIFY)
             if r.status_code==200:
                 try:d=r.json();return True,f"user: {d.get('email') or d.get('id') or 'ok'}"
-                except ValueError:return False,"не JSON (WAF)"
+                except ValueError:return False,L("не JSON (WAF)","not JSON (WAF)")
             e=s.qparse(r)
             hint=""
-            if r.status_code==401:hint=" → токен протух, обнови через /key"
-            elif r.status_code==403:hint=" → доступ запрещён/капча, обнови cookie через /key"
-            return False,f"HTTP {r.status_code} | код={e.eid} | {e.et}{hint}"
-        except requests.exceptions.RequestException as e:return False,f"сеть: {e}"
+            if r.status_code==401:hint=L(" → токен протух, обнови через /key"," → token expired, update via /key")
+            elif r.status_code==403:hint=L(" → доступ запрещён/капча, обнови cookie через /key"," → forbidden/captcha, update cookie via /key")
+            return False,f"HTTP {r.status_code} | "+L("код=","code=")+f"{e.eid} | {e.et}{hint}"
+        except requests.exceptions.RequestException as e:return False,L(f"сеть: {e}",f"network: {e}")
 def settings_menu(q):
     while True:
         s=q.st
-        print(f"\n{'='*58}\n⚙️ НАСТРОЙКИ\n{'='*58}")
-        print(f" 1. Модель текста : {s['model_text']}")
-        print(f" 2. Модель картинок: {s['model_image'] or '—'}")
-        print(f" 3. Модель видео  : {s['model_video'] or '—'}")
-        print(f" 4. Длит. видео   : {s['video_duration']}с")
-        print(f" 5. Рассуждения   : {'вкл' if s['thinking'] else 'выкл'}")
-        print(f" 6. Веб-поиск     : {'вкл' if s['search'] else 'выкл'}")
-        print(f" 7. 🌐 Web-dev    : {'вкл' if s['web_dev'] else 'выкл'}")
-        print(f" 8. 🔊 Озвучка    : {'вкл' if s['speak_all'] else 'выкл'}")
-        print(f" 9. Автосохранение: {'вкл' if s['auto_save'] else 'выкл'}")
-        print(f"10. Папка медиа   : {s['media_dir']}")
-        print(f"11. Ожидание медиа: {s['media_wait_sec']}с")
-        print(f"12. Папка кода    : {s['code_dir']}")
-        print(f"13. Папка web     : {s['web_dir']}")
+        on=L("вкл","on");off=L("выкл","off")
+        print(f"\n{'='*58}\n⚙️ "+L("НАСТРОЙКИ","SETTINGS")+"\n"+'='*58)
+        print(f" 1. "+L("Модель текста","Text model")+f" : {s['model_text']}")
+        print(f" 2. "+L("Модель картинок","Image model")+f": {s['model_image'] or '—'}")
+        print(f" 3. "+L("Модель видео","Video model")+f"  : {s['model_video'] or '—'}")
+        print(f" 4. "+L("Длит. видео","Video duration")+f"   : {s['video_duration']}s")
+        print(f" 5. "+L("Рассуждения","Thinking")+f"   : {on if s['thinking'] else off}")
+        print(f" 6. "+L("Веб-поиск","Web search")+f"     : {on if s['search'] else off}")
+        print(f" 7. 🌐 Web-dev    : {on if s['web_dev'] else off}")
+        print(f" 8. 🔊 "+L("Озвучка","Voice")+f"    : {on if s['speak_all'] else off}")
+        print(f" 9. "+L("Автосохранение","Auto-save")+f": {on if s['auto_save'] else off}")
+        print(f"10. "+L("Папка медиа","Media folder")+f"   : {s['media_dir']}")
+        print(f"11. "+L("Ожидание медиа","Media wait")+f": {s['media_wait_sec']}s")
+        print(f"12. "+L("Папка кода","Code folder")+f"    : {s['code_dir']}")
+        print(f"13. "+L("Папка web","Web folder")+f"     : {s['web_dir']}")
         print(f"14. SPA version   : {s['spa_version']}")
         print(f"15. bx-v          : {s['bx_v']}")
-        print(f"{'—'*40}\n{CYAN}🎙 экран{RESET}")
-        print(f"16. Тишина стопа  : {s['screen_silence_sec']}с")
-        print(f"17. Макс слушания : {s['screen_max_listen']}с")
-        print(f"18. VAD порог     : {s['screen_vad_threshold']}")
-        print(f"19. Микрофон #    : {s['screen_device']}")
-        print(f"20. TTS /screen   : {'вкл' if s['screen_tts'] else 'выкл'}")
-        print(f"21. Курсор        : {'вкл' if s['screen_cursor'] else 'выкл'}")
-        print(f"22. Макс ширина   : {s['screen_max_width']}px")
-        print(f"23. JPEG качество : {s['screen_jpeg_quality']}")
-        print(f"24. Голос edge    : {s['screen_voice']}")
-        print(f"25. Движок TTS    : {s['screen_tts_engine']}")
-        print(" 0. Выйти")
-        c=input("\nПункт: ").strip()
+        print(f"16. "+L("Язык","Language")+f"        : {s['lang']}")
+        print(f"{'—'*40}\n{CYAN}🎙 "+L("экран","screen")+RESET)
+        print(f"17. "+L("Тишина стопа","Silence stop")+f"  : {s['screen_silence_sec']}s")
+        print(f"18. "+L("Макс слушания","Max listen")+f" : {s['screen_max_listen']}s")
+        print(f"19. VAD "+L("порог","threshold")+f"     : {s['screen_vad_threshold']}")
+        print(f"20. "+L("Микрофон #","Mic #")+f"    : {s['screen_device']}")
+        print(f"21. TTS /screen   : {on if s['screen_tts'] else off}")
+        print(f"22. "+L("Курсор","Cursor")+f"        : {on if s['screen_cursor'] else off}")
+        print(f"23. "+L("Макс ширина","Max width")+f"   : {s['screen_max_width']}px")
+        print(f"24. JPEG "+L("качество","quality")+f" : {s['screen_jpeg_quality']}")
+        print(f"25. "+L("Голос edge","Edge voice")+f"    : {s['screen_voice']}")
+        print(f"26. "+L("Движок TTS","TTS engine")+f"    : {s['screen_tts_engine']}")
+        print(" 0. "+L("Выйти","Exit"))
+        c=input("\n"+L("Пункт: ","Item: ")).strip()
         if c in ("0",""):save_cfg(s);return
         if c=="1":
             v=q.pick_model(cur=s["model_text"]);s["model_text"]=v or s["model_text"]
@@ -947,80 +949,101 @@ def settings_menu(q):
         elif c=="3":
             v=q.pick_model(cur=s["model_video"],media="t2v");s["model_video"]=v or s["model_video"]
         elif c=="4":
-            try:s["video_duration"]=max(1,int(input("Сек: ").strip()))
+            try:s["video_duration"]=max(1,int(input(L("Сек: ","Sec: ")).strip()))
             except ValueError:pass
         elif c=="5":s["thinking"]=not s["thinking"]
         elif c=="6":s["search"]=not s["search"]
         elif c=="7":s["web_dev"]=not s["web_dev"]
         elif c=="8":s["speak_all"]=not s["speak_all"]
         elif c=="9":s["auto_save"]=not s["auto_save"]
-        elif c=="10":s["media_dir"]=input("Папка: ").strip() or s["media_dir"]
+        elif c=="10":s["media_dir"]=input(L("Папка: ","Folder: ")).strip() or s["media_dir"]
         elif c=="11":
-            try:s["media_wait_sec"]=max(5,int(input("Сек: ").strip()))
+            try:s["media_wait_sec"]=max(5,int(input(L("Сек: ","Sec: ")).strip()))
             except ValueError:pass
-        elif c=="12":s["code_dir"]=input("Папка: ").strip() or s["code_dir"]
-        elif c=="13":s["web_dir"]=input("Папка: ").strip() or s["web_dir"]
+        elif c=="12":s["code_dir"]=input(L("Папка: ","Folder: ")).strip() or s["code_dir"]
+        elif c=="13":s["web_dir"]=input(L("Папка: ","Folder: ")).strip() or s["web_dir"]
         elif c=="14":s["spa_version"]=input("version: ").strip() or s["spa_version"]
         elif c=="15":s["bx_v"]=input("bx-v: ").strip() or s["bx_v"]
         elif c=="16":
-            try:s["screen_silence_sec"]=max(1,int(input("Сек: ").strip()))
-            except ValueError:pass
+            v=input("ru/en: ").strip().lower()
+            if v in ("ru","en"):
+                s["lang"]=v
+                global LANG;LANG=v
         elif c=="17":
-            try:s["screen_max_listen"]=max(5,int(input("Сек: ").strip()))
+            try:s["screen_silence_sec"]=max(1,int(input(L("Сек: ","Sec: ")).strip()))
             except ValueError:pass
         elif c=="18":
-            try:s["screen_vad_threshold"]=max(0.001,float(input("0.001-0.1: ").strip()))
+            try:s["screen_max_listen"]=max(5,int(input(L("Сек: ","Sec: ")).strip()))
             except ValueError:pass
         elif c=="19":
-            try:s["screen_device"]=int(input("Номер (-1 авто): ").strip());DEV["idx"]=None
+            try:s["screen_vad_threshold"]=max(0.001,float(input("0.001-0.1: ").strip()))
             except ValueError:pass
-        elif c=="20":s["screen_tts"]=not s["screen_tts"]
-        elif c=="21":s["screen_cursor"]=not s["screen_cursor"]
-        elif c=="22":
+        elif c=="20":
+            try:s["screen_device"]=int(input(L("Номер (-1 авто): ","Number (-1 auto): ")).strip());DEV["idx"]=None
+            except ValueError:pass
+        elif c=="21":s["screen_tts"]=not s["screen_tts"]
+        elif c=="22":s["screen_cursor"]=not s["screen_cursor"]
+        elif c=="23":
             try:s["screen_max_width"]=max(640,int(input("px: ").strip()))
             except ValueError:pass
-        elif c=="23":
+        elif c=="24":
             try:s["screen_jpeg_quality"]=min(95,max(40,int(input("40-95: ").strip())))
             except ValueError:pass
-        elif c=="24":
-            v=input("Голос: ").strip()
-            if v:s["screen_voice"]=v
         elif c=="25":
+            v=input(L("Голос: ","Voice: ")).strip()
+            if v:s["screen_voice"]=v
+        elif c=="26":
             v=input("auto/edge/sapi/pyttsx3: ").strip().lower()
             if v in ("auto","edge","sapi","pyttsx3"):s["screen_tts_engine"]=v
         save_cfg(s);print("💾")
 def summary(q):
     s=q.st
-    print(f"\n📌 модель:{s['model_text']} | 🖼:{s['model_image'] or '—'} | 🎬:{s['model_video'] or '—'}")
-    print(f"   🧠:{'вкл' if s['thinking'] else 'выкл'} | 🔍:{'вкл' if s['search'] else 'выкл'} | 🌐:{'вкл' if s['web_dev'] else 'выкл'} | 🔊:{'вкл' if s['speak_all'] else 'выкл'} | Ctrl+C=стоп")
+    on=L("вкл","on");off=L("выкл","off")
+    print(f"\n📌 "+L("модель","model")+f":{s['model_text']} | 🖼:{s['model_image'] or '—'} | 🎬:{s['model_video'] or '—'}")
+    print(f"   🧠:{on if s['thinking'] else off} | 🔍:{on if s['search'] else off} | 🌐:{on if s['web_dev'] else off} | 🔊:{on if s['speak_all'] else off} | Ctrl+C="+L("стоп","stop"))
+def choose_lang(st):
+    global LANG
+    print("\n🌐 Language / Язык:")
+    print("  1) Русский")
+    print("  2) English")
+    print(f"  Enter = {st.get('lang','ru')}")
+    c=input(">>> ").strip()
+    if c=="1":st["lang"]="ru"
+    elif c=="2":st["lang"]="en"
+    LANG=st.get("lang","ru")
+    save_cfg(st)
 def main():
+    global LANG
     print("="*60);print("🥬 QWEN CMD CHAT");print("="*60)
     env=load_env();st=load_cfg()
+    LANG=st.get("lang","ru")
+    choose_lang(st)
     q=Chat(env,st)
     while True:
         try:ok,msg=q.validate()
         except Exception:
-            traceback.print_exc();ok,msg=False,"краш validate"
+            traceback.print_exc();ok,msg=False,L("краш validate","validate crash")
         if ok:print(f"✅ {msg}");break
         print(f"❌ {msg}")
-        if input("Ввести/обновить ключи? (y/n): ").strip().lower()!="y":return
+        if input(L("Ввести/обновить ключи? (y/n): ","Enter/update keys? (y/n): ")).strip().lower()!="y":return
         env["qt"]=input("QWEN_AUTH_TOKEN: ").strip() or env["qt"]
         env["qc"]=input("QWEN_COOKIE: ").strip() or env["qc"]
         save_env(env)
-    print("📥 модели...")
+    print(L("📥 модели...","📥 models..."))
     try:q.q_models()
     except Exception:traceback.print_exc()
     summary(q)
-    print("\n💬 чат...")
+    print("\n💬 "+L("чат...","chat..."))
     try:okres=q.resume()
     except Exception:
         traceback.print_exc();okres=False
     if not okres:
-        input("\nEnter чтобы выйти...");return
-    print("Команды: /settings /chats /open /history /new /model /thinking /search")
+        input("\n"+L("Enter чтобы выйти...","Enter to exit..."));return
+    print(L("Команды: /settings /chats /open /history /new /model /thinking /search",
+            "Commands: /settings /chats /open /history /new /model /thinking /search"))
     print("         /web-developer /screen [on|off] /look /voice /say /video /image /key /exit\n")
     while True:
-        try:text=input("Ты: ").strip()
+        try:text=input(L("Ты: ","You: ")).strip()
         except (EOFError,KeyboardInterrupt):print();break
         if not text:continue
         if text=="/exit":
@@ -1035,28 +1058,28 @@ def main():
             continue
         if text=="/history":q.show_history();continue
         if text=="/thinking":
-            q.st["thinking"]=not q.st["thinking"];save_cfg(q.st);print(f"🧠 {'вкл' if q.st['thinking'] else 'выкл'}");continue
+            q.st["thinking"]=not q.st["thinking"];save_cfg(q.st);print(f"🧠 {L('вкл' if q.st['thinking'] else 'выкл','on' if q.st['thinking'] else 'off')}");continue
         if text=="/search":
-            q.st["search"]=not q.st["search"];save_cfg(q.st);print(f"🔍 {'вкл' if q.st['search'] else 'выкл'}");continue
+            q.st["search"]=not q.st["search"];save_cfg(q.st);print(f"🔍 {L('вкл' if q.st['search'] else 'выкл','on' if q.st['search'] else 'off')}");continue
         if text=="/voice":
-            q.st["speak_all"]=not q.st["speak_all"];save_cfg(q.st);print(f"🔊 {'вкл' if q.st['speak_all'] else 'выкл'}");continue
+            q.st["speak_all"]=not q.st["speak_all"];save_cfg(q.st);print(f"🔊 {L('вкл' if q.st['speak_all'] else 'выкл','on' if q.st['speak_all'] else 'off')}");continue
         if text.startswith("/say"):
-            speak(text[4:].strip() or "Проверка звука.",q.st["screen_voice"],q.st["screen_tts_engine"]);continue
+            speak(text[4:].strip() or L("Проверка звука.","Sound check."),q.st["screen_voice"],q.st["screen_tts_engine"]);continue
         if text.lower() in ("/web-developer","/webdev","/wd"):
-            q.st["web_dev"]=not q.st["web_dev"];save_cfg(q.st);print(f"🌐 {'ВКЛ' if q.st['web_dev'] else 'ВЫКЛ'}");continue
+            q.st["web_dev"]=not q.st["web_dev"];save_cfg(q.st);print(f"🌐 {L('ВКЛ' if q.st['web_dev'] else 'ВЫКЛ','ON' if q.st['web_dev'] else 'OFF')}");continue
         if text.lower().startswith("/screen"):
             a=text.split(None,1)[1].strip().lower() if " " in text else ""
             if a in ("off","stop"):q.screen.stop()
             elif a in ("on","","start"):q.screen.start()
-            else:print(f"🎙 {'активен' if q.screen.running else 'выкл'}")
+            else:print(f"🎙 {L('активен' if q.screen.running else 'выкл','active' if q.screen.running else 'off')}")
             continue
         if text.lower().startswith("/look"):
             rest=text.split(None,1)[1].strip() if " " in text else ""
             png,err=capture(bool(q.st["screen_cursor"]))
             if not png:print(f"❌ {err}");continue
             img=dataurl(png,int(q.st["screen_max_width"]),int(q.st["screen_jpeg_quality"]))
-            print(f"{GRAY}📸 ({len(img)//1024} КБ){RESET}")
-            try:q.send(rest or "Посмотри на мой экран и опиши.",image_url=img,look_ok=False)
+            print(f"{GRAY}📸 ({len(img)//1024} KB){RESET}")
+            try:q.send(rest or L("Посмотри на мой экран и опиши.","Look at my screen and describe."),image_url=img,look_ok=False)
             except KeyboardInterrupt:print(f"\n{YELLOW}⏹{RESET}")
             continue
         if text=="/new":q.q_new();continue
@@ -1071,7 +1094,7 @@ def main():
             env["qc"]=input("QWEN_COOKIE: ").strip() or env["qc"]
             save_env(env)
             try:ok,msg=q.validate()
-            except Exception:ok,msg=False,"краш"
+            except Exception:ok,msg=False,L("краш","crash")
             print("✅" if ok else "❌",msg);continue
         if text.startswith("/video ") or text.startswith("/image "):
             k="t2v" if text.startswith("/video ") else "t2i"
@@ -1079,11 +1102,11 @@ def main():
             except KeyboardInterrupt:print(f"\n{YELLOW}⏹{RESET}")
             continue
         try:q.send(text)
-        except KeyboardInterrupt:print(f"\n{YELLOW}⏹ остановлено{RESET}")
+        except KeyboardInterrupt:print(f"\n{YELLOW}⏹ "+L("остановлено","stopped")+RESET)
     if q.screen.running:q.screen.stop()
-    q.persist();print("До встречи! 👋")
+    q.persist();print(L("До встречи! 👋","See you! 👋"))
 if __name__=="__main__":
     try:main()
     except Exception:
         traceback.print_exc()
-        input("\n💥 Краш. Enter чтобы закрыть...")
+        input("\n💥 "+L("Краш. Enter чтобы закрыть...","Crash. Enter to close..."))
