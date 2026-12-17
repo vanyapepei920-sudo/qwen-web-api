@@ -1,5 +1,5 @@
-# qwen_cmd.py — только Qwen (chat.qwen.ai). При ошибке/протухшем ключе показывает РЕАЛЬНЫЙ код и message из тела ответа.
-# Видео: ссылка есть — не ждём. Ctrl+C = стоп. Защита от вылета. Чат сохраняется между запусками.
+# qwen_cmd.py — только Qwen. Voice по умолчанию ВЫКЛ. Режимы включаются нативно (без вставок в текст).
+# Реальные коды ошибок. Видео: ссылка есть — не ждём. Ctrl+C = стоп. Чат сохраняется между запусками.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio,base64,io,json,os,re,shutil,subprocess,sys,threading,time,uuid,warnings,webbrowser,traceback
 import requests,urllib3
@@ -41,15 +41,13 @@ LOOK=("[look]","не вижу","скриншот","пришли фото","пр�
 SVC=("credit","кредит","подписк","subscription","insufficient","недостаточно","требуется","оформите","upgrade",
  "plan","тариф","error","failed","limit","quota","превышен","denied","forbidden","unavailable","недоступн","запрет","платн","pay","balance","баланс")
 CAPM=("punish","x5secdata","__tmd__","captcha","robot","не робот","убедиться, что вы","слайдер","滑块","пазл","alibaba group","rgv587","fail_sys_user_validate")
-HINT_LOOK="Если тебе нужно увидеть экран пользователя, а скриншот не приложен — начни ответ с [LOOK]. Не выдумывай содержимое экрана."
-HINT_WEB="Ты — senior веб-разработчик. Отвечай полным рабочим кодом в markdown-блоках. Для сайтов — единый index.html."
 LEXT={"python":".py","py":".py","javascript":".js","js":".js","node":".js","typescript":".ts","html":".html","htm":".html",
  "css":".css","json":".json","bash":".sh","sh":".sh","batch":".bat","powershell":".ps1","cpp":".cpp","c":".c","java":".java",
  "go":".go","rust":".rs","php":".php","rb":".rb","sql":".sql","md":".md","txt":".txt","xml":".xml","svg":".svg","yaml":".yml"}
 MIME={"png":"image/png","jpg":"image/jpeg","jpeg":"image/jpeg","webp":"image/webp","gif":"image/gif","bmp":"image/bmp"}
 DEF={"model_text":"qwen3.7-plus","model_image":"","model_video":"","video_duration":5,
  "thinking":False,"search":False,"web_dev":False,"auto_save":False,"media_dir":"./media","media_wait_sec":300,
- "code_dir":"./code","web_dir":"./web","save_code_ask":True,"spa_version":"0.3.26","bx_v":"2.5.37","speak_all":True,
+ "code_dir":"./code","web_dir":"./web","save_code_ask":True,"spa_version":"0.3.26","bx_v":"2.5.37","speak_all":False,
  "screen_silence_sec":3,"screen_max_listen":60,"screen_vad_threshold":0.008,"screen_device":-1,"screen_tts":True,
  "screen_cursor":True,"screen_max_width":1280,"screen_jpeg_quality":75,"screen_voice":"ru-RU-DmitryNeural","screen_tts_engine":"auto"}
 class QErr(Exception):
@@ -414,7 +412,7 @@ class Screen:
                     png,err=capture(bool(st["screen_cursor"]))
                     if png:
                         img=dataurl(png,int(st["screen_max_width"]),int(st["screen_jpeg_quality"]))
-                        ans=q.ask("Вот скриншот моего экрана. Ответь по нему.",img)
+                        ans=q.ask(said,img)
                 ans=(ans or "").replace("[LOOK]","").strip()
                 if ans:
                     print(f"{CYAN}🤖 {ans}{RESET}")
@@ -629,7 +627,6 @@ class Chat:
     def send(s,text,ctype="t2t",_d=0,image_url=None,look_ok=True,quiet=False):
         if not s.qid:
             if not s.q_new():return None
-        mw=int(s.st["screen_max_width"]);q=int(s.st["screen_jpeg_quality"])
         atts,clean=parse_att(text);mp={}
         searching=False
         if ctype=="t2t":model=s.st["model_text"];searching=s.search
@@ -648,8 +645,7 @@ class Chat:
             if raw:srcs.append((raw,mime,"screen.jpg"))
         files=[];upok=0
         if srcs:files,upok=s.q_files(srcs)
-        if ctype=="t2t" and s.screen.running:clean=f"{clean}\n\n[{HINT_LOOK}]"
-        if web:clean=f"[WEB DEV] {HINT_WEB}\n\n{clean}"
+        # текст НЕ модифицируем — режимы включаются нативно через chat_type/feature_config
         ts=int(time.time()*1000);pid=s.qlast
         feat={"output_schema":"phase","thinking_enabled":bool(think)}
         if web:feat["web_dev"]=True;feat["artifacts"]=True
@@ -889,7 +885,6 @@ class Chat:
             if r.status_code==200:
                 try:d=r.json();return True,f"user: {d.get('email') or d.get('id') or 'ok'}"
                 except ValueError:return False,"не JSON (WAF)"
-            # РЕАЛЬНЫЙ код+сообщение из тела, а не просто статус
             e=s.qparse(r)
             hint=""
             if r.status_code==401:hint=" → токен протух, обнови через /key"
