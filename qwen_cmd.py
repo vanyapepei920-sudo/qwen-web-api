@@ -1,5 +1,6 @@
-# qwen_cmd.py — только Qwen. Voice по умолчанию ВЫКЛ. Режимы включаются нативно (без вставок в текст).
-# Реальные коды ошибок. Видео: ссылка есть — не ждём. Ctrl+C = стоп. Чат сохраняется между запусками.
+# qwen_cmd.py — только Qwen. Voice по умолчанию ВЫКЛ. Режимы нативно (без вставок в текст).
+# Ctrl+C мгновенно останавливает генерацию (читатель в потоке + прерываемое ожидание).
+# Реальные коды ошибок. Видео: ссылка есть — не ждём. Чат сохраняется между запусками.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio,base64,io,json,os,re,shutil,subprocess,sys,threading,time,uuid,warnings,webbrowser,traceback
 import requests,urllib3
@@ -592,38 +593,54 @@ class Chat:
             if r.status_code!=200:
                 if is_cap(r.text):raise CapErr(cap_url(r.text) or "PUNISH_PAGE")
                 raise s.qparse(r)
-            state={};shown=False
+            done=threading.Event()
+            def reader():
+                state={};shown=False
+                try:
+                    for ln in r.iter_lines(decode_unicode=True):
+                        if res["stop"]:break
+                        if not ln:continue
+                        res["raw"].append(ln)
+                        t=ln[5:].strip() if ln.startswith("data:") else ln.strip()
+                        if not t or t=="[DONE]":continue
+                        try:e=json.loads(t)
+                        except ValueError:continue
+                        se=srv_err(e)
+                        if se:res["err"]=se;break
+                        if isinstance(e,dict) and not e.get("choices"):
+                            c=ext_cap(e)
+                            if c:res["cap"]=c;break
+                            if e.get("ret") or e.get("error"):
+                                res["err"]=s.qparse(type("R",(),{"status_code":200,"text":t,"headers":{},"json":lambda x=e:x})());break
+                        csrc(e,res["src"]);ph=phase(e)
+                        if any(k in ph for k in SEARCH):
+                            if not shown:print(f"\n{GRAY}🔍 ищу...{RESET}",flush=True);shown=True
+                            tx=ctext(e)
+                            if tx:res["sb"].append(tx);print(f"{GRAY}{tx}{RESET}",end="",flush=True)
+                            continue
+                        pc=pieces(e)
+                        if not pc:res["raw"].append(t)
+                        for k,tx in pc:
+                            pp(k,tx,state)
+                            if k=="answer":res["a"].append(tx)
+                except Exception:
+                    pass
+                finally:
+                    done.set()
+            th=threading.Thread(target=reader,daemon=True);th.start()
             try:
-                for ln in r.iter_lines(decode_unicode=True):
-                    if not ln:continue
-                    res["raw"].append(ln)
-                    t=ln[5:].strip() if ln.startswith("data:") else ln.strip()
-                    if not t or t=="[DONE]":continue
-                    try:e=json.loads(t)
-                    except ValueError:continue
-                    se=srv_err(e)
-                    if se:raise se
-                    if isinstance(e,dict) and not e.get("choices"):
-                        c=ext_cap(e)
-                        if c:raise CapErr(c)
-                        if e.get("ret") or e.get("error"):raise s.qparse(type("R",(),{"status_code":200,"text":t,"headers":{},"json":lambda x=e:x})())
-                    csrc(e,res["src"]);ph=phase(e)
-                    if any(k in ph for k in SEARCH):
-                        if not shown:print(f"\n{GRAY}🔍 ищу...{RESET}",flush=True);shown=True
-                        tx=ctext(e)
-                        if tx:res["sb"].append(tx);print(f"{GRAY}{tx}{RESET}",end="",flush=True)
-                        continue
-                    pc=pieces(e)
-                    if not pc:res["raw"].append(t)
-                    for k,tx in pc:
-                        pp(k,tx,state)
-                        if k=="answer":res["a"].append(tx)
+                while not done.is_set():
+                    time.sleep(0.1)
             except KeyboardInterrupt:
                 res["stop"]=True
                 try:r.close()
                 except Exception:pass
+                done.wait(timeout=3)
+            if res.get("cap"):raise CapErr(res["cap"])
+            if res.get("err"):raise res["err"]
             return res
-        finally:set_busy(False)
+        finally:
+            set_busy(False)
     def send(s,text,ctype="t2t",_d=0,image_url=None,look_ok=True,quiet=False):
         if not s.qid:
             if not s.q_new():return None
@@ -645,7 +662,6 @@ class Chat:
             if raw:srcs.append((raw,mime,"screen.jpg"))
         files=[];upok=0
         if srcs:files,upok=s.q_files(srcs)
-        # текст НЕ модифицируем — режимы включаются нативно через chat_type/feature_config
         ts=int(time.time()*1000);pid=s.qlast
         feat={"output_schema":"phase","thinking_enabled":bool(think)}
         if web:feat["web_dev"]=True;feat["artifacts"]=True
