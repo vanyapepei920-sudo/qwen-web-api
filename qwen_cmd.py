@@ -1,5 +1,6 @@
 # qwen_cmd.py — Qwen. Выбор языка (RU/EN) при запуске. Voice по умолчанию ВЫКЛ. Режимы нативно.
 # Ctrl+C мгновенно останавливает. Реальные коды ошибок. Видео: ссылка есть — не ждём. Чат сохраняется.
+# Капча: без надписи про главную страницу.
 # pip install requests mss sounddevice numpy pillow SpeechRecognition edge-tts pyautogui truststore
 import asyncio,base64,io,json,os,re,shutil,subprocess,sys,threading,time,uuid,warnings,webbrowser,traceback
 import requests,urllib3
@@ -450,8 +451,7 @@ class Chat:
         if e.status:print(f"   HTTP: {e.status}")
         print("!"*60+"\n")
     def qcap(s,url,req=False):
-        print(f"\n{'='*60}\n"+L("🧩 КАПЧА Qwen — РЕШИ ВРУЧНУЮ","🧩 Qwen CAPTCHA — SOLVE MANUALLY")+"\n"+'='*60)
-        print(YELLOW+L("Решай на ГЛАВНОЙ странице чата:","Solve on the MAIN chat page:")+RESET+"\n"+CYAN+f"➡ {QB}/"+RESET)
+        print(f"\n{'='*60}\n"+L("🧩 КАПЧА Qwen","🧩 Qwen CAPTCHA")+"\n"+'='*60)
         if url and url!="PUNISH_PAGE":print(f"{GRAY}➡ {url}{RESET}")
         print(L("F12 → Network → запрос к chat.qwen.ai → cookie:","F12 → Network → request to chat.qwen.ai → cookie:"))
         if req:
