@@ -14,7 +14,7 @@ sudo install curto-os/center.py rootfs/usr/local/bin/curto-center
 sudo install -Dm644 curto-os/center.desktop rootfs/usr/share/applications/curto-center.desktop
 sudo install -Dm644 curto-os/autostart.desktop rootfs/etc/xdg/autostart/curto-liquid.desktop
 sudo bash curto-os/packages.sh rootfs
-sudo chroot rootfs /usr/bin/env QT_QPA_PLATFORM=offscreen /usr/local/bin/curto-center --self-test
+sudo chroot rootfs /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games QT_QPA_PLATFORM=offscreen /usr/local/bin/curto-center --self-test
 sudo chroot rootfs dpkg-query -W plasma-discover plasma-discover-backend-flatpak gamemode mangohud zram-tools mesa-vulkan-drivers
 
 rsvg-convert curto-os/wallpaper.svg -o glass.png
@@ -35,7 +35,7 @@ After=local-fs.target
 ConditionPathExists=/cdrom/casper/filesystem.squashfs
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'test -x /usr/bin/calamares.curto-real && test -x /usr/bin/kdialog && test -x /usr/local/sbin/curto-setup && grep -q shellprocess@curto /etc/calamares/settings.conf && test -x /usr/bin/plasma-discover && test -x /usr/bin/gamemoderun && env QT_QPA_PLATFORM=offscreen /usr/local/bin/curto-center --self-test && echo CURTO_LIVE_OK > /dev/ttyS0'
+ExecStart=/bin/sh -c 'test -x /usr/bin/calamares.curto-real && test -x /usr/bin/kdialog && test -x /usr/local/sbin/curto-setup && grep -q shellprocess@curto /etc/calamares/settings.conf && test -x /usr/bin/plasma-discover && test -x /usr/games/gamemoderun && env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games QT_QPA_PLATFORM=offscreen /usr/local/bin/curto-center --self-test && echo CURTO_LIVE_OK > /dev/ttyS0'
 [Install]
 WantedBy=multi-user.target
 EOF
