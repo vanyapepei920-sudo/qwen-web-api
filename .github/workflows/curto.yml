@@ -2,7 +2,6 @@ name: Curto OS amd64
 on:
   push:
     branches: [curto-os-build]
-    paths: ['curto/**', '.github/workflows/curto.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,4 +15,4 @@ jobs:
           df -h /
           curl -fsSL https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/SHA256SUMS
           curl -fsSL https://releases.ubuntu.com/24.04/SHA256SUMS
-          command -v xorriso || true
+          curl -fsSL https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/ | grep amd64.list
