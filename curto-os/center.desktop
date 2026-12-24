@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Curto Control Center
+Name[ru]=Центр управления Curto
+Comment=Visual profiles, game tools and app store
+Exec=/usr/local/bin/curto-center
+Icon=preferences-system
+Terminal=false
+Categories=Settings;System;
