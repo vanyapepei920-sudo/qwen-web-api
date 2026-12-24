@@ -2,35 +2,51 @@ name: Curto OS amd64
 on:
   push:
     branches: [curto-os-build]
-    paths: ['.github/workflows/curto.yml', 'curto/**']
+    paths: ['.github/workflows/curto.yml', 'curto-os/**']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Fetch and authenticate Kubuntu 24.04.5
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends squashfs-tools xorriso qemu-system-x86 ovmf
+          sudo apt-get install -y --no-install-recommends squashfs-tools xorriso qemu-system-x86 ovmf librsvg2-bin acl
           curl -fL --retry 4 -o upstream.iso https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/kubuntu-24.04.5-desktop-amd64.iso
           echo 'ae59e59c54337bcd8f8e60825b4a3f58797121ae0e89855524ffc92b8075c1d6  upstream.iso' | sha256sum -c
           mkdir media
           sudo mount -o loop,ro upstream.iso media
           ls -lh media/casper
           cat media/boot/grub/grub.cfg
-          mkdir fs
-          sudo mount -o loop,ro "$(du -b media/casper/*.squashfs | sort -rn | head -1 | cut -f2)" fs
-          cat fs/etc/calamares/settings.conf
-          ls -l fs/etc/calamares/modules/
-          cat fs/etc/calamares/modules/unpackfs.conf
-          ls fs/usr/bin/{kdialog,zenity,yad} || true
-          ls fs/usr/share/calamares/branding/
-          ls /dev/kvm || true
-          grep -iE 'calamares|kubuntu|installer' media/casper/filesystem.manifest || true
+      - name: Remaster Curto live system
+        run: bash curto-os/build.sh
+      - name: Boot BIOS and UEFI
+        run: bash curto-os/smoke.sh
+      - name: Save complete installation ISO
+        uses: actions/upload-artifact@v6
+        with:
+          name: Curto-OS-amd64
+          path: |
+            Curto*.iso
+            SHA256SUMS
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: Publish pre-release in parts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          split -b 1800M -d Curto*.iso Curto-OS.iso.part
+          sha256sum Curto-OS.iso.part* > PARTS.sha256
+          tag="curto-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false --title "Curto OS 0.2 amd64 • Preview $GITHUB_RUN_NUMBER" --notes-file curto-os/README.md Curto-OS.iso.part* SHA256SUMS PARTS.sha256
+          gh release view "$tag" --json assets,url --jq '.url, (.assets[] | [.name,.size,.url] | @tsv)'
+          cat SHA256SUMS
