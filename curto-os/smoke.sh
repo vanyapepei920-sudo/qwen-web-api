@@ -7,7 +7,7 @@ for mode in bios uefi; do
     extra=(-drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,unit=1,file=vars.fd)
   fi
   sudo setfacl -m u:"$USER":rw /dev/kvm || true
-  qemu-system-x86_64 -machine accel=kvm:tcg -cpu max -smp 2 -m 4096 -nic none -display none -no-reboot -serial file:$mode.log "${extra[@]}" -cdrom Curto-OS-0.2-amd64.iso -boot d &
+  qemu-system-x86_64 -machine accel=kvm:tcg -cpu max -smp 2 -m 4096 -nic none -display none -no-reboot -serial file:$mode.log "${extra[@]}" -cdrom Curto-OS-0.3-amd64.iso -boot d &
   pid=$!
   for _ in {1..200}; do
     sleep 3
