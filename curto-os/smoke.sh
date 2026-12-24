@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+sudo setfacl -m u:"$USER":rw /dev/kvm
+for mode in bios uefi; do
+  extra=()
+  if [[ $mode == uefi ]]; then
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+    extra=(-drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,unit=1,file=vars.fd)
+  fi
+  qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 4096 -nic none -display none -no-reboot -serial file:$mode.log "${extra[@]}" -cdrom Curto-OS-0.2-amd64.iso -boot d &
+  pid=$!
+  for _ in {1..120}; do
+    sleep 3
+    if grep -q CURTO_LIVE_OK "$mode.log"; then break; fi
+    kill -0 "$pid" || break
+  done
+  kill "$pid" || true
+  wait "$pid" || true
+  tail -c 1000 "$mode.log"
+  grep -q CURTO_LIVE_OK "$mode.log"
+  echo "$mode passed"
+done
