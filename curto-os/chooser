@@ -2,7 +2,7 @@
 set -eu
 real=/usr/bin/calamares.curto-real
 case " $* " in *" --version "*|*" --help "*|*" -v "*) exec "$real" "$@";; esac
-title="Curto OS 0.2  •  Рабочий стол"
+title="Curto OS 0.3  •  Рабочий стол"
 choice=$(kdialog --title "$title" --radiolist "Выберите окружение. Дополнительные сеансы устанавливаются рядом с KDE.\nДля них подключитесь к интернету до начала установки." \
  liquid "Liquid Glass  ·  KDE Plasma с эффектом размытия" on \
  kde "KDE Plasma  ·  стандартный вид Kubuntu" off \
