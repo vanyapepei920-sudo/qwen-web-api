@@ -1,0 +1,27 @@
+#!/bin/bash
+set -eu
+real=/usr/bin/calamares.curto-real
+case " $* " in *" --version "*|*" --help "*|*" -v "*) exec "$real" "$@";; esac
+title="Curto OS 0.2  •  Рабочий стол"
+choice=$(kdialog --title "$title" --radiolist "Выберите окружение. Дополнительные сеансы устанавливаются рядом с KDE.\nДля них подключитесь к интернету до начала установки." \
+ liquid "Liquid Glass  ·  KDE Plasma с эффектом размытия" on \
+ kde "KDE Plasma  ·  стандартный вид Kubuntu" off \
+ gnome "GNOME  ·  через интернет" off \
+ xfce "Xfce  ·  через интернет" off \
+ cinnamon "Cinnamon  ·  через интернет" off \
+ mate "MATE  ·  через интернет" off) || exit 0
+case "$choice" in
+ liquid|kde) ;;
+ gnome|xfce|cinnamon|mate)
+   if ! getent hosts archive.ubuntu.com >/dev/null; then
+     kdialog --error "Проверьте интернет или выберите Liquid Glass либо KDE."
+     exit 1
+   fi ;;
+ *) exit 1 ;;
+esac
+if (( EUID != 0 )); then
+  kdialog --error "Запустите установщик через системный ярлык с правами администратора."
+  exit 1
+fi
+printf 'dontChroot: false\ntimeout: 3600\nscript:\n  - "/usr/local/sbin/curto-setup %s"\n' "$choice" > /etc/calamares/modules/curto.conf
+exec "$real" "$@"
