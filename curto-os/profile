@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+case "${1:-}" in
+  ultra) blur=true; strength=8; anim=0.85; opacity=82; wobbly=true ;;
+  balanced) blur=true; strength=4; anim=0.55; opacity=90; wobbly=false ;;
+  performance) blur=false; strength=1; anim=0.25; opacity=100; wobbly=false ;;
+  *) exit 2 ;;
+esac
+[[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] || exit 3
+kwriteconfig5 --file kwinrc --group Plugins --key blurEnabled "$blur"
+kwriteconfig5 --file kwinrc --group Plugins --key wobblywindowsEnabled "$wobbly"
+kwriteconfig5 --file kwinrc --group Plugins --key translucencyEnabled "$blur"
+kwriteconfig5 --file kwinrc --group Plugins --key magiclampEnabled false
+kwriteconfig5 --file kwinrc --group Plugins --key glideEnabled false
+kwriteconfig5 --file kwinrc --group Effect-blur --key BlurStrength "$strength"
+kwriteconfig5 --file kdeglobals --group KDE --key AnimationDurationFactor "$anim"
+kwriteconfig5 --file breezerc --group Style --key MenuOpacity "$opacity"
+mkdir -p "$HOME/.config/curto"
+printf '%s\n' "$1" > "$HOME/.config/curto/profile"
+qdbus org.kde.KWin /KWin reconfigure || true
