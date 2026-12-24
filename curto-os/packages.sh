@@ -23,7 +23,7 @@ done
 mkdir -p "$root/run"
 mount -t tmpfs -o size=32m tmpfs "$root/run"
 chroot "$root" env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
-chroot "$root" env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends plasma-discover plasma-discover-backend-flatpak plasma-discover-backend-packagekit flatpak gamemode mangohud zram-tools python3-pyqt5 mesa-vulkan-drivers
+chroot "$root" env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends plasma-discover plasma-discover-backend-flatpak packagekit flatpak gamemode mangohud zram-tools python3-pyqt5 mesa-vulkan-drivers
 chroot "$root" apt-get clean
 printf 'ALGO=lz4\nPERCENT=25\nPRIORITY=100\n' > "$root/etc/default/zramswap"
 chroot "$root" systemctl enable zramswap.service
