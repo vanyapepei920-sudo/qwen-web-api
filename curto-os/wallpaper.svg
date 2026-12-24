@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3200" height="2000" viewBox="0 0 1600 1000">
+<defs>
+<linearGradient id="sky" x2=".8" y2="1"><stop stop-color="#060925"/><stop offset=".46" stop-color="#332981"/><stop offset=".7" stop-color="#126daf"/><stop offset="1" stop-color="#061131"/></linearGradient>
+<radialGradient id="glow"><stop stop-color="#70fff9"/><stop offset="1" stop-color="#36c8ff" stop-opacity="0"/></radialGradient>
+<linearGradient id="ice" x2=".2" y2="1"><stop stop-color="#eaffff"/><stop offset=".025" stop-color="#88f8ff" stop-opacity=".85"/><stop offset=".15" stop-color="#407bff" stop-opacity=".3"/><stop offset=".54" stop-color="#090e54" stop-opacity=".75"/><stop offset=".91" stop-color="#955ef6" stop-opacity=".6"/><stop offset="1" stop-color="#f8caff"/></linearGradient>
+<path id="wave" d="M-400 510 C260 1280 670 -450 1720 155 Q2220 900 1330 720 C630 415 210 1630 -400 810Z" fill="url(#ice)" stroke="#d4ffff" stroke-opacity=".48" stroke-width="2"/>
+</defs>
+<rect width="1600" height="1000" fill="url(#sky)"/>
+<ellipse cx="1060" cy="450" rx="730" ry="590" fill="url(#glow)"/>
+<g xmlns:xlink="http://www.w3.org/1999/xlink">
+<use xlink:href="#wave" transform="translate(-190 -60) rotate(-17 800 500)"/>
+<use xlink:href="#wave" transform="rotate(12 800 500)"/>
+<use xlink:href="#wave" transform="translate(24 228) rotate(-6 800 500)"/>
+<use xlink:href="#wave" transform="translate(0 540) rotate(23 800 500)"/>
+</g></svg>
