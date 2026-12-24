@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+session=plasma
+case "$1" in
+ liquid)
+   install -d /etc/xdg/autostart
+   cat > /etc/xdg/autostart/curto-liquid.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Curto Liquid Glass
+Exec=/usr/local/bin/curto-liquid
+OnlyShowIn=KDE;
+EOF
+   ;;
+ kde) ;;
+ gnome) pkg="gnome-session gnome-shell nautilus gnome-terminal"; session=gnome ;;
+ xfce) pkg="xfce4 xfce4-terminal"; session=xfce ;;
+ cinnamon) pkg="cinnamon-desktop-environment"; session=cinnamon ;;
+ mate) pkg="mate-desktop-environment"; session=mate ;;
+ *) exit 2 ;;
+esac
+if [[ -n ${pkg:-} ]]; then
+  apt-get -o Acquire::Retries=3 update
+  apt-get -o Acquire::Retries=3 install -y --no-install-recommends $pkg
+  test -f "/usr/share/xsessions/$session.desktop" || test -f "/usr/share/wayland-sessions/$session.desktop"
+  install -d /var/lib/sddm
+  printf '[Last]\nSession=%s.desktop\n' "$session" > /var/lib/sddm/state.conf
+  chown sddm:sddm /var/lib/sddm/state.conf
+  for home in /home/*; do
+    [[ -d "$home" && ! -L "$home" ]] || continue
+    if [[ ! -e "$home/.dmrc" && ! -L "$home/.dmrc" ]]; then
+      printf '[Desktop]\nSession=%s\n' "$session" > "$home/.dmrc"
+      chown --reference="$home" "$home/.dmrc"
+    fi
+  done
+fi
+printf 'Curto OS 0.2 (Kubuntu 24.04.5 LTS)\nDesktop=%s\n' "$1" > /etc/curto-release
+rm -f /usr/bin/calamares.curto-real /etc/systemd/system/multi-user.target.wants/curto-check.service /etc/systemd/system/curto-check.service
