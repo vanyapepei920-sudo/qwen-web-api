@@ -2,6 +2,7 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 session=plasma
+rm -f /etc/xdg/autostart/curto-liquid.desktop
 case "$1" in
  liquid)
    install -d /etc/xdg/autostart
@@ -35,5 +36,5 @@ if [[ -n ${pkg:-} ]]; then
     fi
   done
 fi
-printf 'Curto OS 0.2 (Kubuntu 24.04.5 LTS)\nDesktop=%s\n' "$1" > /etc/curto-release
+printf 'Curto OS 0.3 (Kubuntu 24.04.5 LTS)\nDesktop=%s\n' "$1" > /etc/curto-release
 rm -f /usr/bin/calamares.curto-real /etc/systemd/system/multi-user.target.wants/curto-check.service /etc/systemd/system/curto-check.service
