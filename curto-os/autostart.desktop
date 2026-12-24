@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Curto Liquid Glass
+Exec=/usr/local/bin/curto-liquid
+OnlyShowIn=KDE;
