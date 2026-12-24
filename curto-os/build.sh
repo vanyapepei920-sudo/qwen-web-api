@@ -38,17 +38,17 @@ sed -e 's/timeout=30/timeout=6/' -e 's/Kubuntu/Curto OS 0.2/g' -e '/menuentry "O
 cat media/casper/SHA256SUMS
 extra=()
 if grep -q filesystem.squashfs media/casper/SHA256SUMS; then
-  (cd changes/casper && sha256sum filesystem.squashfs) > changes/casper/SHA256SUMS
+  (cd changes/casper && sha256sum -b filesystem.squashfs) > changes/casper/SHA256SUMS
   extra=(-map changes/casper/SHA256SUMS /casper/SHA256SUMS -rm /casper/SHA256SUMS.gpg --)
 fi
-grep -vE '(casper/(filesystem\.(size|squashfs)|SHA256SUMS(\.gpg)?)|boot/grub/grub.cfg|md5sum.txt)$' media/md5sum.txt > changes/md5sum.txt
+grep -vE '(casper/(filesystem\.(size|squashfs)|SHA256SUMS(\.gpg)?)|boot/grub/grub.cfg|boot/grub/i386-pc/eltorito.img|boot.catalog|md5sum.txt)$' media/md5sum.txt > changes/md5sum.txt
 (cd changes && md5sum ./casper/filesystem.* ./boot/grub/grub.cfg >> md5sum.txt)
 if [[ -f changes/casper/SHA256SUMS ]]; then
   (cd changes && md5sum ./casper/SHA256SUMS >> md5sum.txt)
 else
   (cd media && md5sum ./casper/SHA256SUMS* >> ../changes/md5sum.txt)
 fi
-xorriso -indev upstream.iso -outdev "$iso" -compliance large_files \
+xorriso -indev upstream.iso -outdev "$iso" \
   -map changes/boot/grub/grub.cfg /boot/grub/grub.cfg \
   -map changes/casper/filesystem.squashfs /casper/filesystem.squashfs \
   -map changes/casper/filesystem.size /casper/filesystem.size \
