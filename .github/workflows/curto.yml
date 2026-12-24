@@ -1,0 +1,19 @@
+name: Curto OS amd64
+on:
+  push:
+    branches: [curto-os-build]
+    paths: ['curto/**', '.github/workflows/curto.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check Ubuntu media and runner capacity
+        run: |
+          df -h /
+          curl -fsSL https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/SHA256SUMS
+          curl -fsSL https://releases.ubuntu.com/24.04/SHA256SUMS
+          command -v xorriso || true
